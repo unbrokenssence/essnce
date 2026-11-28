@@ -11,7 +11,7 @@ while not LocalPlayer do
 end
 local Config = {
 	BrandName = "essnce",
-	BrandVersion = "1.0",
+	BrandVersion = "1.1",
 	LogoColor = Color3.fromRGB(0, 108, 255),
 	SubText = "Free",
 	GameName = "deagle duels",
