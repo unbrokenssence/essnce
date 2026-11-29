@@ -11,11 +11,11 @@ while not LocalPlayer do
 end
 local Config = {
 	BrandName = "essnce",
-	BrandVersion = "1.1",
+	BrandVersion = "1.0",
 	LogoColor = Color3.fromRGB(0, 108, 255),
 	SubText = "Free",
 	GameName = "deagle duels",
-	GameVersion = "idk",
+	GameVersion = "1.2",
 	CustomGameIcon = "https://raw.githubusercontent.com/Essluau/icons/refs/heads/main/IMG_6995.webp",
 	GameIconFileName = "essnce_deagle_duels_icon.webp",
 	ScriptUrl = "https://raw.githubusercontent.com/unbrokenssence/essnce/refs/heads/main/source.lua",
