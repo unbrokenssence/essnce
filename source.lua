@@ -1,6 +1,3 @@
---[[
-ААААААА ЖОПА БЛЯДЬ ЕБАДЬ НАХУЙ СУКА БЛЯТЬ 
-]]
 local S = {
     Players             = game:GetService("Players"),
     Workspace           = game:GetService("Workspace"),
@@ -16,6 +13,7 @@ local S = {
     VirtualInputManager = game:GetService("VirtualInputManager"),
     Lighting            = game:GetService("Lighting"),
     ContentProvider     = game:GetService("ContentProvider"),
+    CollectionService   = game:GetService("CollectionService"),
 }
 
 local LocalPlayer = S.Players.LocalPlayer
@@ -186,17 +184,53 @@ local playCustomSound = (function()
         ["Fatality"]      = "rbxassetid://6534947869",
     }
 
+    local SoundTemplates = {}
+    local SoundContainer = Instance.new("Folder")
+    SoundContainer.Name = "EssnceHitSoundCache"
+    SoundContainer.Parent = S.SoundService
+
+    task.spawn(function()
+        local toPreload = {}
+        for name, assetId in pairs(AssetSounds) do
+            local tpl = Instance.new("Sound")
+            tpl.Name = "EssnceTpl_" .. name
+            tpl.SoundId = assetId
+            tpl.Looped = false
+            tpl.Volume = 0
+            tpl.Parent = SoundContainer
+            SoundTemplates[name] = tpl
+            table.insert(toPreload, tpl)
+        end
+        pcall(function()
+            S.ContentProvider:PreloadAsync(toPreload)
+        end)
+    end)
+
     return function(name, volume)
         if not name or name == "None" or name == "Default" then return end
         local assetId = AssetSounds[name]
         if not assetId then return end
 
-        local snd = Instance.new("Sound")
-        snd.SoundId = assetId
-        snd.Volume = volume or 1
+        local tpl = SoundTemplates[name]
+        local snd
+        if tpl and tpl.Parent then
+            snd = tpl:Clone()
+        else
+            snd = Instance.new("Sound")
+            snd.SoundId = assetId
+        end
+        snd.Name = "EssnceCustomHitSound"
+        snd:SetAttribute("EssnceCustomHitSound", true)
+        snd.Volume = math.clamp(tonumber(volume) or 1, 0, 10)
+        snd.TimePosition = 0
         snd.Looped = false
         snd.Parent = S.SoundService
         snd:Play()
+        snd.Ended:Once(function()
+            if snd and snd.Parent then
+                pcall(function() snd:Destroy() end)
+            end
+        end)
         S.Debris:AddItem(snd, 4)
     end
 end)()
@@ -522,9 +556,12 @@ local Config = {
     WidgetHitlogs      = false,
     WidgetSlowed       = false,
     WidgetManualArrows = false,
+    WidgetAccentColor  = Color3.fromRGB(163, 115, 255),
 
     FastStrafe          = false,
     FastStrafeSpeed     = 35,
+    LegitStrafeAssist   = false,
+    LegitStrafeStrength = 50,
     NoShiftSlowdown     = false,
     EdgeJump            = false,
     PixelSurf           = false,
@@ -752,6 +789,18 @@ local Config = {
     CustomSelfModelEnabled = false,
     CustomSelfModel        = "Tung Tung Sahur",
     CustomSelfModelScale   = 1,
+
+    GameKnifeChangerEnabled = false,
+    GameKnifeModel          = "Default",
+    GameKnifeSkinEnabled    = false,
+    GameKnifeSkin           = "Default",
+    GameKarambitSkin        = "Default",
+    GameM9Skin              = "Default",
+    GameButterflySkin       = "Default",
+    GameDeagleSkinEnabled   = false,
+    GameDeagleSkin          = "Red Rage",
+    RemoveScreenEffects     = false,
+    RemoveKillSounds        = false,
 }
 
 local HysteriaHUD = {}
@@ -771,6 +820,9 @@ local State = {
     LastShotTimestamp     = 0,
     LastShotPartName      = "head",
     LastShotConfirmed     = false,
+    LastManualWallbang    = nil,
+    GameClearShot         = nil,
+    FindWallbangOrigin    = nil,
     PendingShots          = {},
     LastAutoShootTime     = 0,
     LastLocalShootTick    = 0,
@@ -791,6 +843,7 @@ local State = {
     CustomSelfModelInst   = nil,
     ChamsAPI              = nil,
     Skins                 = nil,
+    GameKnifeAPI          = nil,
 
     AirStuckAnchoredParts = {},
     AirStuckSavedSpeeds   = {},
@@ -1441,16 +1494,30 @@ end
 end)()
 
 ;(function()
-    local lastHitTriggerTime = 0
-    local function onHit(dmgAmount)
+    local lastLocalHitmarkerTime = 0
+    local lastConsumedHitmarkerTime = 0
+    local lastConfirmedHitTime = 0
+    local function onHit(dmgAmount, source)
         local now = os.clock()
-        if (now - lastHitTriggerTime) < 0.05 then return end
-        lastHitTriggerTime = now
+        local isDuplicateConfirm = false
+        if source == "hitmarker" then
+            if (now - lastLocalHitmarkerTime) < 0.04 then return end
+            lastLocalHitmarkerTime = now
+        elseif source == "confirmed" then
+            if lastLocalHitmarkerTime > lastConsumedHitmarkerTime and (now - lastLocalHitmarkerTime) < 0.45 then
+                lastConsumedHitmarkerTime = lastLocalHitmarkerTime
+                isDuplicateConfirm = true
+            elseif (now - lastConfirmedHitTime) < 0.04 then
+                return
+            end
+            lastConfirmedHitTime = now
+        end
+
         State.LastShotConfirmed = true
 
         local confirmedRec = nil
         local pending = State.PendingShots
-        if pending then
+        if pending and not isDuplicateConfirm then
             for i = #pending, 1, -1 do
                 local rec = pending[i]
                 if not rec or (now - rec.time) > 0.8 then
@@ -1462,11 +1529,13 @@ end)()
             end
         end
 
-        if Config.HitSound and Config.HitSound ~= "Default" and Config.HitSound ~= "None" then
-            playCustomSound(Config.HitSound, Config.HitSoundVolume)
-        end
-        if Config.HitOverlayEnabled then
-            HitOverlay.Emit(Config.HitOverlayColor)
+        if not isDuplicateConfirm then
+            if Config.HitSound and Config.HitSound ~= "Default" and Config.HitSound ~= "None" then
+                playCustomSound(Config.HitSound, Config.HitSoundVolume)
+            end
+            if Config.HitOverlayEnabled then
+                HitOverlay.Emit(Config.HitOverlayColor)
+            end
         end
 
         local targetRef = (confirmedRec and confirmedRec.target) or State.LastShotTarget
@@ -1498,18 +1567,20 @@ end)()
             end
         end
 
-        if HysteriaHUD.PushLog then
-            local partStr = tostring((confirmedRec and confirmedRec.partName) or State.LastShotPartName or "head"):lower()
-            if isKill then
-                HysteriaHUD.PushLog("hit", string.format('<font transparency="0.5">Killed </font>%s<font transparency="0.5"> in </font>%s', targetName, partStr))
-            else
-                local dmg = typeof(dmgAmount) == "number" and math.floor(dmgAmount) or 50
-                HysteriaHUD.PushLog("hit", string.format('<font transparency="0.5">Hit </font>%s<font transparency="0.5"> for </font>%d', targetName, dmg))
+        if not isDuplicateConfirm then
+            if HysteriaHUD.PushLog then
+                local partStr = tostring((confirmedRec and confirmedRec.partName) or State.LastShotPartName or "head"):lower()
+                if isKill then
+                    HysteriaHUD.PushLog("hit", string.format('<font transparency="0.5">Killed </font>%s<font transparency="0.5"> in </font>%s', targetName, partStr))
+                else
+                    local dmg = typeof(dmgAmount) == "number" and math.floor(dmgAmount) or 50
+                    HysteriaHUD.PushLog("hit", string.format('<font transparency="0.5">Hit </font>%s<font transparency="0.5"> for </font>%d', targetName, dmg))
+                end
             end
-        end
 
-        if Config.TrashTalk then
-            triggerTrashTalk(targetName)
+            if Config.TrashTalk then
+                triggerTrashTalk(targetName)
+            end
         end
     end
 
@@ -1518,7 +1589,7 @@ end)()
         local oldShowHitmarker = GameRefs.GuiController.showHitmarker
         GameRefs.GuiController.showHitmarker = function(self, ...)
             local args = {...}
-            task.spawn(function() onHit(args[1]) end)
+            pcall(onHit, args[1], "hitmarker")
             return oldShowHitmarker(self, ...)
         end
     end
@@ -1527,7 +1598,7 @@ end)()
         _G._EssnceDamageConfirmedHooked = true
         GameRefs.DamageConfirmed.OnClientEvent:Connect(function(...)
             local args = {...}
-            onHit(args[1])
+            onHit(args[1], "confirmed")
         end)
     end
 end)()
@@ -2397,6 +2468,541 @@ local updateAllVMChams, updateSelfChams, updateWorldWeaponChams
     end
 end)()
 
+;(function()
+    local VMC = GameRefs.VMController
+    local Consts = GameRefs.Constants
+    local vmAttrName = (Consts and Consts.VIEW_MODEL_ATTRIBUTE) or "ViewModel"
+    local ViewModelsFolder = BlasterFolder and BlasterFolder:FindFirstChild("ViewModels")
+    if not VMC or not ViewModelsFolder then return end
+
+    local KNIFE_KEYWORDS = {
+        "knife", "karambit", "butterfly", "bayonet", "m9", "kunai", "katana",
+        "dagger", "talon", "flip", "gut", "huntsman", "stiletto", "kukri",
+        "scythe", "sword", "blade", "axe", "crowbar", "melee", "trench",
+        "navaja", "bowie", "falchion", "shadow", "ursus", "skeleton",
+        "nomad", "paracord", "survival", "classic", "bat",
+    }
+    local OFFSET_ATTRS = {
+        "ViewModelOffsetX", "ViewModelOffsetY", "ViewModelOffsetZ",
+        "SlideOffset", "AimOffset", "AimSlideOffset", "InclineModel", "SprintOffset",
+    }
+
+    local GAME_DEAGLE_SKINS = {
+        { name = "Red Rage", tex = "rbxassetid://8465967363", cls = "Texture", col = Color3.fromRGB(255, 0, 0) },
+        { name = "Cosmic Flare", tex = "rbxassetid://87793565550583", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Whiteout", tex = "rbxassetid://108282006296809", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Blizzard", tex = "rbxassetid://7797622159", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Coldfire", tex = "rbxassetid://9808854981", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Astral", tex = "rbxassetid://125770349743683", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Dreadfire", tex = "rbxassetid://71117296176107", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "404", tex = "rbxassetid://9099782826", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Burned", tex = "rbxassetid://36584451", cls = "Texture", col = Color3.fromRGB(255, 0, 4) },
+        { name = "Shadow", tex = "rbxassetid://92815810942284", cls = "Texture", col = Color3.fromRGB(0, 0, 0) },
+        { name = "Inferno Star", tex = "rbxassetid://6131509091", cls = "Texture", col = Color3.fromRGB(170, 137, 7) },
+        { name = "Pixelated Havoc", tex = "rbxassetid://6034097283", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Caution", tex = "rbxassetid://146225806", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Spider Web", tex = "rbxassetid://135740684973337", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Dark Presence", tex = "rbxassetid://6802896201", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Frankenstrat", tex = "rbxassetid://325673460", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Ghost Walker", tex = "rbxassetid://94906583457271", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Carbon Stealth", tex = "rbxassetid://122238641950780", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Magma", tex = "rbxassetid://79359601946406", cls = "Texture", col = Color3.fromRGB(255, 0, 4) },
+        { name = "Plasma", tex = "rbxassetid://92815810942284", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Pumpkin", tex = "rbxassetid://129229037528618", cls = "Texture", col = Color3.fromRGB(255, 207, 94) },
+        { name = "Candy Clouds", tex = "rbxassetid://110831261114219", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Blaze", tex = "rbxassetid://82290588789211", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Blazing Soul", tex = "rbxassetid://104591529090015", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Nightshot", tex = "rbxassetid://14928767764", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Crimson", tex = "rbxassetid://78722142971501", cls = "Texture", col = Color3.fromRGB(144, 0, 0) },
+        { name = "Hellborn", tex = "rbxassetid://139658671909502", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Lavaflow", tex = "rbxassetid://101147537248892", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Emberfall", tex = "rbxassetid://94891720463921", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "ShockWave", tex = "rbxassetid://2210047481", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Ethereal Flame", tex = "rbxassetid://88098306919355", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Jungle Strike", tex = "rbxassetid://91947711605215", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Crimson Wrath", tex = "rbxassetid://104864640353852", cls = "Texture", col = Color3.fromRGB(115, 115, 115) },
+        { name = "Classic", tex = "", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Dual Tone", tex = "rbxassetid://7740972221", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Redline", tex = "rbxassetid://1619172543", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Purple Storm", tex = "rbxassetid://101184081834286", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Sapphire", tex = "rbxassetid://75771873608824", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Royal Gold", tex = "rbxassetid://265021864", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Molten Eclipse", tex = "rbxassetid://128523683339956", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Scorch", tex = "rbxassetid://89369722032054", cls = "Decal", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Ashfall", tex = "rbxassetid://123241519754273", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Flame Seeker", tex = "rbxassetid://77219321279026", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Voltage", tex = "rbxassetid://113926844791973", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Solaris", tex = "rbxassetid://71802776569660", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Shadow Reaper", tex = "rbxassetid://81899979340755", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Secret 1", tex = "rbxassetid://139261317086612", cls = "Decal", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Secret 2", tex = "rbxassetid://80480813233409", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Secret 3", tex = "rbxassetid://121714748200019", cls = "Decal", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Secret 4", tex = "rbxassetid://88947804753067", cls = "Texture", col = Color3.fromRGB(0, 34, 255) },
+        { name = "Secret 5", tex = "rbxassetid://78722142971501", cls = "Texture", col = Color3.fromRGB(255, 0, 0) },
+        { name = "Secret 6", tex = "rbxassetid://96999246130806", cls = "Texture", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Secret 7", tex = "rbxassetid://110263765854347", cls = "Decal", col = Color3.fromRGB(255, 255, 255) },
+        { name = "Secret 8", tex = "rbxassetid://96571860731384", cls = "Decal", col = Color3.fromRGB(255, 255, 255) },
+    }
+    local GAME_KNIFE_SKINS_BY_TYPE = {
+        Karambit = {
+            { name = "Default", tex = "", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Purple Phantom", tex = "rbxassetid://92687052345483", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Arctic", tex = "rbxassetid://110932488683720", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Abyss Wave", tex = "rbxassetid://127394988571278", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Blazing Fang", tex = "rbxassetid://124744522423810", col = Color3.fromRGB(229, 255, 0) },
+            { name = "Infernal", tex = "rbxassetid://87525165198618", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Void Edge", tex = "rbxassetid://88098306919355", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Jungle Reaper", tex = "rbxassetid://96346457785909", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 1", tex = "rbxassetid://86188350624098", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 2", tex = "rbxassetid://132770902197390", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 3", tex = "rbxassetid://82221183086068", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 4", tex = "rbxassetid://109174957193228", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 5", tex = "rbxassetid://102723320208623", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 6", tex = "rbxassetid://2181802528", col = Color3.fromRGB(255, 255, 255) },
+        },
+        M9Bayonet = {
+            { name = "Default", tex = "", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Classic", tex = "rbxassetid://129927285053499", col = Color3.fromRGB(152, 152, 152) },
+            { name = "Blue Edge", tex = "rbxassetid://4648494725", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Emerald", tex = "rbxassetid://114472368533001", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Ruby Swirl", tex = "rbxassetid://91404425785367", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Purple Curse", tex = "rbxassetid://81213889194290", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 1", tex = "rbxassetid://1008494800", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 2", tex = "rbxassetid://1470081340", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 3", tex = "rbxassetid://12576752", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 4", tex = "rbxassetid://131817476590251", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 5", tex = "rbxassetid://875393214", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 6", tex = "rbxassetid://1610870661", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 7", tex = "rbxassetid://1298155234", col = Color3.fromRGB(255, 255, 255) },
+        },
+        Butterfly = {
+            { name = "Default", tex = "", col = Color3.fromRGB(255, 255, 255) },
+            { name = "GoldStrike", tex = "rbxassetid://133742211619620", col = Color3.fromRGB(255, 179, 0) },
+            { name = "Sapphire Strike", tex = "rbxassetid://90893916853050", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Violet Thunder", tex = "rbxassetid://120785827655354", col = Color3.fromRGB(255, 255, 255) },
+            { name = "FrostBorn", tex = "rbxassetid://2210047481", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Red Eclipse", tex = "rbxassetid://104864640353852", col = Color3.fromRGB(115, 115, 115) },
+            { name = "Secret 1", tex = "rbxassetid://653174481", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 2", tex = "rbxassetid://127656828764486", col = Color3.fromRGB(200, 255, 0) },
+            { name = "Secret 3", tex = "rbxassetid://16010925", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 4", tex = "rbxassetid://114459844418979", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 5", tex = "rbxassetid://1565612797", col = Color3.fromRGB(0, 0, 0) },
+            { name = "Secret 6", tex = "rbxassetid://117136466", col = Color3.fromRGB(255, 255, 255) },
+            { name = "Secret 7", tex = "rbxassetid://8186983247", col = Color3.fromRGB(255, 255, 255) },
+        },
+    }
+    local GAME_DEAGLE_BY_NAME = {}
+    local GAME_DEAGLE_OPTIONS = {}
+    local GAME_KNIFE_BY_TYPE_NAME = {}
+    local GAME_KNIFE_SKIN_OPTIONS_BY_TYPE = {}
+    for _, sk in ipairs(GAME_DEAGLE_SKINS) do
+        GAME_DEAGLE_BY_NAME[sk.name] = sk
+        table.insert(GAME_DEAGLE_OPTIONS, sk.name)
+    end
+    for kType, list in pairs(GAME_KNIFE_SKINS_BY_TYPE) do
+        local byName, opts = {}, {}
+        for _, sk in ipairs(list) do
+            byName[sk.name] = sk
+            table.insert(opts, sk.name)
+        end
+        GAME_KNIFE_BY_TYPE_NAME[kType] = byName
+        GAME_KNIFE_SKIN_OPTIONS_BY_TYPE[kType] = opts
+    end
+    GAME_KNIFE_BY_TYPE_NAME.M9Bayonet["M9 Classic"] = GAME_KNIFE_BY_TYPE_NAME.M9Bayonet["Classic"]
+
+    local SavedOrigDecals = setmetatable({}, { __mode = "k" })
+    local SavedOrigAttrs = setmetatable({}, { __mode = "k" })
+    local DiscoveredKnives = {}
+    local DiscoveredSet = {}
+
+    local function applyDeagleSkinToModel(vmModel)
+        if not vmModel then return end
+        for _, d in ipairs(vmModel:GetDescendants()) do
+            if d.Name == "EssnceGameSkinOverlay" then
+                pcall(function() d:Destroy() end)
+            end
+        end
+        if not Config.GameDeagleSkinEnabled then return end
+        local skin = GAME_DEAGLE_BY_NAME[Config.GameDeagleSkin]
+        if not skin or skin.tex == "" then return end
+        local faces = Enum.NormalId:GetEnumItems()
+        for _, d in ipairs(vmModel:GetDescendants()) do
+            if d:IsA("BasePart") and (d.Name == "ForTexture" or d.Name == "ForTexture1") then
+                for _, face in ipairs(faces) do
+                    local inst = Instance.new(skin.cls == "Decal" and "Decal" or "Texture")
+                    inst.Name = "EssnceGameSkinOverlay"
+                    inst.Face = face
+                    inst.Texture = skin.tex
+                    inst.Color3 = skin.col
+                    inst.Transparency = 0
+                    if inst:IsA("Texture") then
+                        inst.StudsPerTileU = 2
+                        inst.StudsPerTileV = 2
+                    end
+                    inst.Parent = d
+                end
+            end
+        end
+    end
+
+    local function resolveKnifeTypeFromModelName(vmModelName)
+        local mn = string.lower(vmModelName or "")
+        if string.find(mn, "karambit", 1, true) then
+            return "Karambit"
+        elseif string.find(mn, "bayonet", 1, true) or string.find(mn, "m9", 1, true) then
+            return "M9Bayonet"
+        elseif string.find(mn, "butterfly", 1, true) then
+            return "Butterfly"
+        end
+        return nil
+    end
+
+    local function resolveSelectedKnifeSkin(kType)
+        if not kType then return nil end
+        local selName
+        if kType == "Karambit" then
+            selName = Config.GameKarambitSkin
+        elseif kType == "M9Bayonet" then
+            selName = Config.GameM9Skin
+        elseif kType == "Butterfly" then
+            selName = Config.GameButterflySkin
+        end
+        local map = GAME_KNIFE_BY_TYPE_NAME[kType]
+        if not map then return nil end
+        return map[selName] or map[Config.GameKnifeSkin]
+    end
+
+    local function applyKnifeSkinToModel(vmModel)
+        if not vmModel then return end
+        local kType = resolveKnifeTypeFromModelName(vmModel.Name)
+        local skin = Config.GameKnifeSkinEnabled and resolveSelectedKnifeSkin(kType) or nil
+        local applyTex = skin and skin.tex ~= ""
+        for _, d in ipairs(vmModel:GetDescendants()) do
+            if d:IsA("Decal") and d.Name ~= "SleeveDecal" then
+                local pn = d.Parent and d.Parent.Name or ""
+                if pn ~= "SleeveL" and pn ~= "SleeveR" and pn ~= "LeftArm" and pn ~= "RightArm" then
+                    local orig = SavedOrigDecals[d]
+                    if not orig then
+                        orig = { tex = d.Texture, col = d.Color3 }
+                        SavedOrigDecals[d] = orig
+                    end
+                    if applyTex then
+                        d.Texture = skin.tex
+                        d.Color3 = skin.col
+                    else
+                        d.Texture = orig.tex
+                        d.Color3 = orig.col
+                    end
+                end
+            end
+        end
+    end
+
+    local function applyGameSkinToVM(vmObj)
+        if type(vmObj) ~= "table" or vmObj.destroyed or vmObj.spectatorMode then return end
+        local vmModel = rawget(vmObj, "model")
+        if not vmModel then return end
+        local tool = rawget(vmObj, "blaster")
+        local mn = string.lower(vmModel.Name)
+        if string.find(mn, "desert eagle", 1, true) or string.find(mn, "deagle", 1, true) then
+            applyDeagleSkinToModel(vmModel)
+        elseif tool and isKnifeToolName(tool.Name) or string.find(mn, "karambit", 1, true) or string.find(mn, "bayonet", 1, true) or string.find(mn, "butterfly", 1, true) or string.find(mn, "knife", 1, true) then
+            applyKnifeSkinToModel(vmModel)
+        end
+    end
+
+    local function isKnifeVMInstance(vm)
+        if not vm or not vm:IsA("Model") then return false end
+        if string.sub(vm.Name, -3) ~= "_VM" then return false end
+        if vm:FindFirstChild("MuzzleAttachment", true) then return false end
+        local anims = vm:FindFirstChild("Animations")
+        if anims then
+            if anims:FindFirstChild("Shoot") or anims:FindFirstChild("Reload") then
+                return false
+            end
+            if anims:FindFirstChild("Hit") then
+                return true
+            end
+        end
+        local nl = string.lower(string.sub(vm.Name, 1, -4))
+        for _, kw in ipairs(KNIFE_KEYWORDS) do
+            if string.find(nl, kw, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function scanGameKnives()
+        table.clear(DiscoveredKnives)
+        table.clear(DiscoveredSet)
+        if ViewModelsFolder then
+            for _, child in ipairs(ViewModelsFolder:GetChildren()) do
+                if isKnifeVMInstance(child) then
+                    local base = string.sub(child.Name, 1, -4)
+                    if not DiscoveredSet[base] then
+                        DiscoveredSet[base] = true
+                        table.insert(DiscoveredKnives, base)
+                    end
+                end
+            end
+        end
+        table.sort(DiscoveredKnives)
+        if #DiscoveredKnives == 0 then
+            table.insert(DiscoveredKnives, "Knife")
+        end
+        return DiscoveredKnives
+    end
+
+    local function isKnifeToolInstance(tool)
+        if not tool or not tool:IsA("Tool") then return false end
+        if SavedOrigAttrs[tool] ~= nil then return true end
+        if isKnifeToolName(tool.Name) then return true end
+        if tool:GetAttribute("IsKnife") == true then return true end
+        local curAttr = tool:GetAttribute(vmAttrName)
+        if typeof(curAttr) == "string" and curAttr ~= "" then
+            if DiscoveredSet[curAttr] then return true end
+            local vm = ViewModelsFolder and ViewModelsFolder:FindFirstChild(curAttr .. "_VM")
+            if vm and isKnifeVMInstance(vm) then return true end
+        end
+        if State.ActiveKnifeController and State.ActiveKnifeController.tool == tool then
+            return true
+        end
+        return false
+    end
+
+    local function ensureOrigSaved(tool)
+        if SavedOrigAttrs[tool] then return SavedOrigAttrs[tool] end
+        local snap = {
+            vm = tool:GetAttribute(vmAttrName),
+            offsets = {},
+        }
+        for _, attr in ipairs(OFFSET_ATTRS) do
+            local v = tool:GetAttribute(attr)
+            snap.offsets[attr] = if v == nil then false else v
+        end
+        SavedOrigAttrs[tool] = snap
+        return snap
+    end
+
+    local function applyKnifeAttributesToTool(tool)
+        if not isKnifeToolInstance(tool) then return false end
+        local snap = ensureOrigSaved(tool)
+        if Config.GameKnifeChangerEnabled then
+            local targetName = Config.GameKnifeModel
+            if not targetName or targetName == "Default" or not ViewModelsFolder:FindFirstChild(targetName .. "_VM") then
+                scanGameKnives()
+                targetName = DiscoveredKnives[1]
+            end
+            local vmTemplate = targetName and ViewModelsFolder:FindFirstChild(targetName .. "_VM")
+            if not vmTemplate then return false end
+            if tool:GetAttribute(vmAttrName) ~= targetName then
+                tool:SetAttribute(vmAttrName, targetName)
+            end
+            for _, attr in ipairs(OFFSET_ATTRS) do
+                local tv = vmTemplate:GetAttribute(attr)
+                if tv ~= nil then
+                    tool:SetAttribute(attr, tv)
+                elseif snap.offsets[attr] ~= nil then
+                    local origVal = if snap.offsets[attr] == false then nil else snap.offsets[attr]
+                    if tool:GetAttribute(attr) ~= origVal then
+                        tool:SetAttribute(attr, origVal)
+                    end
+                end
+            end
+            return true
+        else
+            if snap.vm ~= nil and tool:GetAttribute(vmAttrName) ~= snap.vm then
+                tool:SetAttribute(vmAttrName, snap.vm)
+            end
+            for _, attr in ipairs(OFFSET_ATTRS) do
+                local ov = snap.offsets[attr]
+                if ov == false then
+                    if tool:GetAttribute(attr) ~= nil then tool:SetAttribute(attr, nil) end
+                elseif ov ~= nil then
+                    tool:SetAttribute(attr, ov)
+                end
+            end
+            return true
+        end
+    end
+
+    local function desiredVMModelName(tool)
+        if Config.GameKnifeChangerEnabled then
+            local targetName = Config.GameKnifeModel
+            if targetName and targetName ~= "Default" and ViewModelsFolder:FindFirstChild(targetName .. "_VM") then
+                return targetName .. "_VM"
+            end
+        end
+        local snap = SavedOrigAttrs[tool]
+        local origName = snap and snap.vm or tool:GetAttribute(vmAttrName)
+        if typeof(origName) == "string" and origName ~= "" then
+            return origName .. "_VM"
+        end
+        return nil
+    end
+
+    local function swapControllerVM(kCtrl)
+        if type(kCtrl) ~= "table" or kCtrl.destroyed then return end
+        local tool = rawget(kCtrl, "tool")
+        if not isKnifeToolInstance(tool) then return end
+        applyKnifeAttributesToTool(tool)
+
+        local oldVMC = rawget(kCtrl, "viewModelController")
+        local wantModelName = desiredVMModelName(tool)
+        if oldVMC and not oldVMC.destroyed and oldVMC.model and wantModelName and oldVMC.model.Name == wantModelName then
+            return
+        end
+
+        local char = kCtrl.character or LocalPlayer.Character
+        if not char then return end
+
+        local wasEnabled = oldVMC and oldVMC.enabled == true
+        local savedGui = oldVMC and oldVMC.guiController
+        if oldVMC and not oldVMC.destroyed and type(oldVMC.destroy) == "function" then
+            pcall(oldVMC.destroy, oldVMC)
+        end
+
+        local okNew, newVMC = pcall(VMC.new, tool, {
+            character = char,
+            sourcePlayer = LocalPlayer,
+        })
+        if okNew and newVMC then
+            if savedGui and type(newVMC.setGuiController) == "function" then
+                pcall(newVMC.setGuiController, newVMC, savedGui)
+            end
+            kCtrl.viewModelController = newVMC
+            State.ActiveKnifeController = kCtrl
+            if wasEnabled and type(newVMC.enable) == "function" then
+                pcall(newVMC.enable, newVMC)
+            end
+        end
+    end
+
+    local function collectLocalKnifeControllers()
+        local list, seen = {}, {}
+        if State.ActiveKnifeController then
+            seen[State.ActiveKnifeController] = true
+            table.insert(list, State.ActiveKnifeController)
+        end
+        if type(getgc) == "function" then
+            pcall(function()
+                for _, v in ipairs(getgc(true)) do
+                    if type(v) == "table" and not seen[v] and rawget(v, "tool") ~= nil and rawget(v, "viewModelController") ~= nil and rawget(v, "attacking") ~= nil then
+                        seen[v] = true
+                        table.insert(list, v)
+                    end
+                end
+            end)
+        end
+        return list
+    end
+
+    local function refreshAllGameKnives()
+        scanGameKnives()
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if bp then
+            for _, child in ipairs(bp:GetChildren()) do
+                if isKnifeToolInstance(child) then applyKnifeAttributesToTool(child) end
+            end
+        end
+        local char = LocalPlayer.Character
+        if char then
+            for _, child in ipairs(char:GetChildren()) do
+                if isKnifeToolInstance(child) then applyKnifeAttributesToTool(child) end
+            end
+        end
+        for _, kCtrl in ipairs(collectLocalKnifeControllers()) do
+            swapControllerVM(kCtrl)
+        end
+    end
+
+    scanGameKnives()
+
+    if not _G._EssnceGameKnifeVMNewHooked then
+        _G._EssnceGameKnifeVMNewHooked = true
+        local prevVMNew = VMC.new
+        VMC.new = function(tool, opts, ...)
+            local isLocal = typeof(tool) == "Instance"
+                and (type(opts) ~= "table" or (opts.spectatorMode ~= true and (opts.sourcePlayer == nil or opts.sourcePlayer == LocalPlayer)))
+            if isLocal and isKnifeToolInstance(tool) then
+                scanGameKnives()
+                applyKnifeAttributesToTool(tool)
+            end
+            local vmObj = prevVMNew(tool, opts, ...)
+            if isLocal and vmObj then
+                applyGameSkinToVM(vmObj)
+            end
+            return vmObj
+        end
+    end
+
+    local function refreshAllGameSkins()
+        local seen = {}
+        local function handleVMC(vmc)
+            if type(vmc) == "table" and not seen[vmc] then
+                seen[vmc] = true
+                applyGameSkinToVM(vmc)
+            end
+        end
+        if State.ActiveController and State.ActiveController.viewModelController then
+            handleVMC(State.ActiveController.viewModelController)
+        end
+        if State.ActiveKnifeController and State.ActiveKnifeController.viewModelController then
+            handleVMC(State.ActiveKnifeController.viewModelController)
+        end
+        if type(getgc) == "function" then
+            pcall(function()
+                for _, v in ipairs(getgc(true)) do
+                    if type(v) == "table" and rawget(v, "viewModelController") and (rawget(v, "blaster") ~= nil or rawget(v, "tool") ~= nil) then
+                        handleVMC(v.viewModelController)
+                    end
+                end
+            end)
+        end
+    end
+
+    State.GameKnifeAPI = {
+        getOptions = function()
+            return scanGameKnives()
+        end,
+        getKnifeSkinOptions = function()
+            return GAME_KNIFE_SKIN_OPTIONS_BY_TYPE.Karambit
+        end,
+        getKarambitSkinOptions = function()
+            return GAME_KNIFE_SKIN_OPTIONS_BY_TYPE.Karambit
+        end,
+        getM9SkinOptions = function()
+            return GAME_KNIFE_SKIN_OPTIONS_BY_TYPE.M9Bayonet
+        end,
+        getButterflySkinOptions = function()
+            return GAME_KNIFE_SKIN_OPTIONS_BY_TYPE.Butterfly
+        end,
+        getDeagleSkinOptions = function()
+            return GAME_DEAGLE_OPTIONS
+        end,
+        refresh = function()
+            task.spawn(refreshAllGameKnives)
+        end,
+        refreshSkins = function()
+            task.spawn(refreshAllGameSkins)
+        end,
+        applyToVM = function(vmObj)
+            applyGameSkinToVM(vmObj)
+        end,
+        syncController = function(kCtrl)
+            if Config.GameKnifeChangerEnabled then
+                task.defer(function()
+                    swapControllerVM(kCtrl)
+                end)
+            end
+            if Config.GameKnifeSkinEnabled and kCtrl and kCtrl.viewModelController then
+                applyGameSkinToVM(kCtrl.viewModelController)
+            end
+        end,
+    }
+end)()
+
 if not _G._EssnceVMShootAnimHooked then
     _G._EssnceVMShootAnimHooked = true
     local oldPlayShootAnimation = GameRefs.VMController.playShootAnimation
@@ -2543,6 +3149,9 @@ end
 BC.equip = function(self, ...)
     State.ActiveController = self
     applyWeaponMods(self)
+    if State.GameKnifeAPI and State.GameKnifeAPI.applyToVM and self.viewModelController then
+        pcall(State.GameKnifeAPI.applyToVM, self.viewModelController)
+    end
     return OrigMethods.equip(self, ...)
 end
 
@@ -2609,6 +3218,9 @@ if KC and _G._EssnceOrigKnifeMethods then
 
     KC.equip = function(self, ...)
         State.ActiveKnifeController = self
+        if State.GameKnifeAPI and State.GameKnifeAPI.syncController then
+            pcall(State.GameKnifeAPI.syncController, self)
+        end
         return OrigKnifeMethods.equip(self, ...)
     end
 
@@ -4112,26 +4724,241 @@ end)()
     end
 end)()
 
+;(function()
+    local cachedExclude, lastExcludeTick = {}, 0
+    local wbRayParams = RaycastParams.new()
+    wbRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    wbRayParams.IgnoreWater = true
+
+    local wbOverlapParams = OverlapParams.new()
+    wbOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+
+    local function hasRejectPartTag(inst)
+        local p = inst
+        while p and p ~= S.Workspace do
+            if S.CollectionService:HasTag(p, "rejectPart") then
+                return true
+            end
+            p = p.Parent
+        end
+        return false
+    end
+
+    local function getRayExcludeList()
+        local now = os.clock()
+        if (now - lastExcludeTick) > 0.5 then
+            lastExcludeTick = now
+            local excludeTag = (GameRefs.Constants and GameRefs.Constants.RAY_EXCLUDE_TAG) or "RayExclude"
+            local ok, tagged = pcall(function() return S.CollectionService:GetTagged(excludeTag) end)
+            cachedExclude = (ok and type(tagged) == "table") and tagged or {}
+        end
+        local list = table.clone(cachedExclude)
+        if LocalPlayer.Character then table.insert(list, LocalPlayer.Character) end
+        if CurrentCamera then table.insert(list, CurrentCamera) end
+        if State.CustomSelfModelInst then table.insert(list, State.CustomSelfModelInst) end
+        return list
+    end
+
+    local function getTeamCollisionGroup()
+        if LocalPlayer.Team and not LocalPlayer.Neutral then
+            return LocalPlayer.Team.Name
+        end
+        return nil
+    end
+
+    local function isPointInsideSolid(pt, targetChar, baseList, teamCg)
+        local list = table.clone(baseList)
+        if targetChar then table.insert(list, targetChar) end
+        wbOverlapParams.FilterDescendantsInstances = list
+        if teamCg then
+            pcall(function() wbOverlapParams.CollisionGroup = teamCg end)
+        else
+            pcall(function() wbOverlapParams.CollisionGroup = "Default" end)
+        end
+        local ok, hits = pcall(function() return S.Workspace:GetPartBoundsInRadius(pt, 0.18, wbOverlapParams) end)
+        if not ok or type(hits) ~= "table" then return false end
+        for _, part in ipairs(hits) do
+            if not hasRejectPartTag(part) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function gameClearShot(fromPos, toPos, targetChar, useSphere)
+        local delta = toPos - fromPos
+        local totalDist = delta.Magnitude
+        if totalDist <= 0.001 then return true, nil end
+
+        local unit = delta.Unit
+        local list = getRayExcludeList()
+        wbRayParams.FilterDescendantsInstances = list
+        local teamCg = getTeamCollisionGroup()
+        if teamCg then
+            pcall(function() wbRayParams.CollisionGroup = teamCg end)
+        else
+            pcall(function() wbRayParams.CollisionGroup = "Default" end)
+        end
+
+        local curFrom = fromPos
+        local remaining = totalDist
+        for _ = 1, 5 do
+            local step = math.min(1000, remaining)
+            local hit = useSphere
+                and S.Workspace:Spherecast(curFrom, 0.11, unit * step, wbRayParams)
+                or S.Workspace:Raycast(curFrom, unit * step, wbRayParams)
+            if not hit then
+                if step >= remaining - 0.001 then
+                    return true, nil
+                end
+                curFrom = curFrom + unit * step
+                remaining = remaining - step
+            elseif hasRejectPartTag(hit.Instance) then
+                table.insert(list, hit.Instance)
+                wbRayParams.FilterDescendantsInstances = list
+                local advance = math.max(hit.Distance + 0.02, 0.02)
+                if advance >= remaining then
+                    return true, nil
+                end
+                curFrom = curFrom + unit * advance
+                remaining = remaining - advance
+            elseif targetChar and hit.Instance:IsDescendantOf(targetChar) then
+                return true, nil
+            else
+                return false, hit
+            end
+        end
+        return false, nil
+    end
+
+    local FAST_CLOSE_STEPS = { 2.5, 6.0, 10.0, 14.0 }
+    local FULL_CLOSE_STEPS = { 1.5, 3.0, 4.5, 6.0, 8.0, 10.0, 12.5, 14.0 }
+    local EXT_STEPS        = { 17.0, 21.0, 24.0 }
+
+    local function findWallbangOrigin(baseOrigin, targetPos, targetChar, fastMode)
+        local directOk, wallHit = gameClearShot(baseOrigin, targetPos, targetChar, true)
+        if directOk then
+            return baseOrigin, true
+        end
+
+        local toTarget = targetPos - baseOrigin
+        local targetDist = toTarget.Magnitude
+        if targetDist <= 0.001 then return nil, false end
+
+        local fwd = toTarget.Unit
+        local worldUp = Vector3.new(0, 1, 0)
+        local right = (math.abs(fwd:Dot(worldUp)) < 0.98) and fwd:Cross(worldUp).Unit or Vector3.new(1, 0, 0)
+        local orthoUp = right:Cross(fwd).Unit
+
+        local peekDirs = {
+            right,
+            -right,
+            orthoUp,
+            (right + orthoUp).Unit,
+            (-right + orthoUp).Unit,
+            (fwd * 0.65 + right * 0.76).Unit,
+            (fwd * 0.65 - right * 0.76).Unit,
+            (fwd * 0.65 + orthoUp * 0.76).Unit,
+        }
+        if wallHit and wallHit.Normal then
+            local wn = wallHit.Normal
+            local wallSide = wn:Cross(worldUp)
+            if wallSide.Magnitude > 0.05 then
+                wallSide = wallSide.Unit
+                table.insert(peekDirs, 1, wallSide)
+                table.insert(peekDirs, 2, -wallSide)
+            end
+        end
+        if not fastMode then
+            table.insert(peekDirs, (-right * 0.85 - fwd * 0.5).Unit)
+            table.insert(peekDirs, (right * 0.85 - fwd * 0.5).Unit)
+            table.insert(peekDirs, -orthoUp * 0.65)
+        end
+
+        local closeSteps = fastMode and FAST_CLOSE_STEPS or FULL_CLOSE_STEPS
+        local fwdDirs = fastMode
+            and { fwd, (fwd + right * 0.3).Unit, (fwd - right * 0.3).Unit }
+            or { fwd, (fwd + right * 0.35).Unit, (fwd - right * 0.35).Unit, (fwd + orthoUp * 0.35).Unit }
+        local maxFwdDist = math.max(0.5, targetDist - 1.0)
+
+        local baseList = getRayExcludeList()
+        local teamCg = getTeamCollisionGroup()
+
+        local function tryPeek(steps)
+            for _, dist in ipairs(steps) do
+                for _, d in ipairs(peekDirs) do
+                    local cand = baseOrigin + d * dist
+                    if not isPointInsideSolid(cand, targetChar, baseList, teamCg)
+                        and gameClearShot(baseOrigin, cand, nil, false)
+                        and gameClearShot(cand, targetPos, targetChar, true) then
+                        return cand
+                    end
+                end
+            end
+            return nil
+        end
+
+        local function tryPen(steps)
+            for _, dist in ipairs(steps) do
+                if dist <= maxFwdDist then
+                    for _, d in ipairs(fwdDirs) do
+                        local cand = baseOrigin + d * dist
+                        if not isPointInsideSolid(cand, targetChar, baseList, teamCg)
+                            and gameClearShot(cand, targetPos, targetChar, true) then
+                            return cand
+                        end
+                    end
+                end
+            end
+            return nil
+        end
+
+        -- Pass 1 & 2: close unobstructed peeks first, then close wall exits (<= 14 st)
+        local cand = tryPeek(closeSteps)
+        if cand then return cand, false end
+
+        cand = tryPen(closeSteps)
+        if cand then return cand, false end
+
+        -- Exact exit probe right behind the blocking wall if wallHit is within 22 st
+        if wallHit and wallHit.Distance and wallHit.Distance <= 22 then
+            local exactWallSteps = {
+                math.min(24, wallHit.Distance + 1.2),
+                math.min(24, wallHit.Distance + 3.0),
+                math.min(24, wallHit.Distance + 5.5),
+            }
+            cand = tryPen(exactWallSteps)
+            if cand then return cand, false end
+        end
+
+        -- Pass 3: extended mid-range peek & penetration (17..24 st) when closer offsets can't clear
+        cand = tryPeek(EXT_STEPS)
+        if cand then return cand, false end
+
+        cand = tryPen(EXT_STEPS)
+        if cand then return cand, false end
+
+        return nil, false
+    end
+
+    State.GameClearShot = gameClearShot
+    State.FindWallbangOrigin = findWallbangOrigin
+end)()
+
 getBestTarget = (function()
-    local losParams = RaycastParams.new()
-    losParams.FilterType = Enum.RaycastFilterType.Exclude
-    losParams.IgnoreWater = true
+    local wbTargetCache = setmetatable({}, {__mode = "k"})
 
     local function hasLineOfSight(targetPart, character)
         CurrentCamera = S.Workspace.CurrentCamera
         if not CurrentCamera then return false, nil end
-        losParams.FilterDescendantsInstances = {CurrentCamera, LocalPlayer.Character}
+        local clearFn = State.GameClearShot
+        if not clearFn then return false, nil end
 
         if isThirdPersonEffective() then
             local origins = getLocalBodyOrigins()
             if not origins or #origins == 0 then return false, nil end
             for _, origin in ipairs(origins) do
-                local dir = targetPart.Position - origin
-                if dir.Magnitude <= 0.001 then
-                    return true, origin
-                end
-                local hit = S.Workspace:Raycast(origin, dir, losParams)
-                if not hit or hit.Instance:IsDescendantOf(character) then
+                if clearFn(origin, targetPart.Position, character, false) then
                     return true, origin
                 end
             end
@@ -4140,10 +4967,7 @@ getBestTarget = (function()
 
         local origin = getShotOrigin()
         if not origin then return false, nil end
-        local dir = targetPart.Position - origin
-        if dir.Magnitude <= 0.001 then return true, origin end
-        local hit = S.Workspace:Raycast(origin, dir, losParams)
-        if not hit or hit.Instance:IsDescendantOf(character) then
+        if clearFn(origin, targetPart.Position, character, false) then
             return true, origin
         end
         return false, nil
@@ -4157,8 +4981,8 @@ getBestTarget = (function()
     }
     local HITSCAN_GROUP_ORDER = { "Head", "Torso", "Arms", "Legs" }
 
-    local function resolveTargetPartForChar(char, hum)
-        if not char then return nil end
+    local function resolveTargetPartForChar(char, hum, baseOrigin)
+        if not char then return nil, nil end
         local enabledGroups = {}
         if typeof(Config.Hitscan) == "table" then
             for _, grp in ipairs(Config.Hitscan) do enabledGroups[grp] = true end
@@ -4179,19 +5003,19 @@ getBestTarget = (function()
                 table.insert(orderedGroups, grp)
             end
         end
-        if #orderedGroups == 0 then return nil end
+        if #orderedGroups == 0 then return nil, nil end
 
-        if not Config.WallCheck or Config.Wallbang then
+        if not Config.WallCheck then
             for _, grp in ipairs(orderedGroups) do
                 local candidates = HITSCAN_GROUP_PARTS[grp]
                 if candidates then
                     for _, partName in ipairs(candidates) do
                         local p = char:FindFirstChild(partName)
-                        if p and p:IsA("BasePart") then return p end
+                        if p and p:IsA("BasePart") then return p, baseOrigin end
                     end
                 end
             end
-            return nil
+            return nil, nil
         end
 
         for _, grp in ipairs(orderedGroups) do
@@ -4208,6 +5032,40 @@ getBestTarget = (function()
                 end
             end
         end
+
+        if Config.Wallbang and State.FindWallbangOrigin and baseOrigin then
+            local now = os.clock()
+            local cached = wbTargetCache[char]
+            if cached and (now - cached.Time) < 0.05 then
+                if cached.Part and cached.Part.Parent == char then
+                    return cached.Part, cached.Origin
+                end
+                return nil, nil
+            end
+
+            for _, grp in ipairs(orderedGroups) do
+                local candidates = HITSCAN_GROUP_PARTS[grp]
+                if candidates then
+                    local p = nil
+                    for _, partName in ipairs(candidates) do
+                        local found = char:FindFirstChild(partName)
+                        if found and found:IsA("BasePart") then
+                            p = found
+                            break
+                        end
+                    end
+                    if p then
+                        local wbOrigin = State.FindWallbangOrigin(baseOrigin, p.Position, char, true)
+                        if wbOrigin then
+                            wbTargetCache[char] = { Part = p, Origin = wbOrigin, Time = now }
+                            return p, wbOrigin
+                        end
+                    end
+                end
+            end
+            wbTargetCache[char] = { Part = nil, Origin = nil, Time = now }
+        end
+
         return nil, nil
     end
 
@@ -4241,7 +5099,10 @@ getBestTarget = (function()
             if not hum or hum.Health <= 0 then return end
             if not isEnemyCharacter(char, player) then return end
 
-            local part, visibleOrigin = resolveTargetPartForChar(char, hum)
+            local checkPart = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
+            if checkPart and (checkPart.Position - shotOrigin).Magnitude > (maxRange + (Config.Wallbang and 26 or 6)) then return end
+
+            local part, visibleOrigin = resolveTargetPartForChar(char, hum, shotOrigin)
             if part and part:IsA("BasePart") then
                 local effectiveOrigin = visibleOrigin or shotOrigin
                 local dist3d = (part.Position - effectiveOrigin).Magnitude
@@ -4397,58 +5258,19 @@ end)()
         return list
     end
 
-    local wbLosParams = RaycastParams.new()
-    wbLosParams.FilterType = Enum.RaycastFilterType.Exclude
-    wbLosParams.IgnoreWater = true
-
-    local function hasClearShot(fromPos, toPos, targetChar)
-        local delta = toPos - fromPos
-        if delta.Magnitude <= 0.001 then return true end
-        wbLosParams.FilterDescendantsInstances = {LocalPlayer.Character, CurrentCamera}
-        local hit = S.Workspace:Raycast(fromPos, delta, wbLosParams)
-        return (not hit) or (targetChar and hit.Instance:IsDescendantOf(targetChar))
-    end
-
-    local function findWallbangOrigin(baseOrigin, targetPos, targetChar)
-        if hasClearShot(baseOrigin, targetPos, targetChar) then
-            return baseOrigin
+    local function findWallbangOrigin(baseOrigin, targetPos, targetChar, fastMode)
+        if State.FindWallbangOrigin then
+            return State.FindWallbangOrigin(baseOrigin, targetPos, targetChar, fastMode)
         end
-
-        local maxOff = math.clamp(Config.WallbangOffset or 6, 1, 10)
-        local toTarget = targetPos - baseOrigin
-        local targetDist = toTarget.Magnitude
-        if targetDist <= 0.001 then return nil end
-
-        local fwd = toTarget.Unit
-        local flatFwd = Vector3.new(fwd.X, 0, fwd.Z)
-        local right = flatFwd.Magnitude > 0.01 and flatFwd.Unit:Cross(Vector3.new(0, 1, 0)).Unit or Vector3.new(1, 0, 0)
-        local up = Vector3.new(0, 1, 0)
-
-        local steps = { maxOff * 0.25, maxOff * 0.5, maxOff * 0.75, maxOff }
-        for _, dist in ipairs(steps) do
-            local fwdDist = math.min(dist, math.max(0.5, targetDist - 1.5))
-            local candidates = {
-                baseOrigin + fwd * fwdDist,
-                baseOrigin + right * dist,
-                baseOrigin - right * dist,
-                baseOrigin + up * dist,
-                baseOrigin + (right + up).Unit * dist,
-                baseOrigin + (-right + up).Unit * dist,
-                baseOrigin + (fwd + up).Unit * fwdDist,
-            }
-            for _, cand in ipairs(candidates) do
-                if hasClearShot(cand, targetPos, targetChar) then
-                    return cand
-                end
-            end
-        end
-
-        return nil
+        return baseOrigin, true
     end
 
     local function customCastRays(a1, a2, a3, a4, a5)
         State.LastShotTarget = nil
         State.LastShotConfirmed = false
+        if a1 == LocalPlayer then
+            State.LastManualWallbang = nil
+        end
 
         local origin = a2
         if a1 == LocalPlayer and isThirdPersonEffective() then
@@ -4469,16 +5291,23 @@ end)()
             if math.random(1, 100) <= Config.HitChance then
                 local target = getBestTarget()
                 if target and target.Part and target.Humanoid then
-                    if isThirdPersonEffective() and target.ShotOrigin then
+                    local baseOrigin = origin
+                    if (isThirdPersonEffective() or Config.Wallbang) and target.ShotOrigin then
                         origin = target.ShotOrigin
                     end
-                    local aimPos = getPredictedPosition(target.Part, target.Character, origin)
+                    local partPos = target.Part.Position
                     if Config.Wallbang then
-                        local wbOrigin = findWallbangOrigin(origin, aimPos, target.Character)
+                        local wbOrigin = findWallbangOrigin(baseOrigin, partPos, target.Character, false)
                         if wbOrigin then
                             origin = wbOrigin
                             target.ShotOrigin = wbOrigin
+                        elseif target.ShotOrigin then
+                            origin = target.ShotOrigin
                         end
+                    end
+                    local aimPos = getPredictedPosition(target.Part, target.Character, origin)
+                    if Config.Wallbang and State.GameClearShot and not State.GameClearShot(origin, aimPos, target.Character, false) then
+                        aimPos = partPos
                     end
                     target.PredictedPosition = aimPos
                     local targetDir = aimPos - origin
@@ -4488,56 +5317,56 @@ end)()
                         State.LastShotTarget    = target
                         State.LastShotTimestamp = os.clock()
                         State.LastShotPartName  = target.Part.Name
-                        for i = 1, #a3 do a3[i] = targetDir.Unit * a3[i].Magnitude end
+                        local neededLen = targetDir.Magnitude + 4
+                        for i = 1, #a3 do
+                            local rayLen = math.max(a3[i].Magnitude, neededLen)
+                            a3[i] = targetDir.Unit * rayLen
+                        end
                     end
                 end
             end
         end
 
-        local castResults = nil
-        if Config.Wallbang and a1 == LocalPlayer and typeof(a3) == "table" then
-            local targets = collectWallbangTargets()
-            if #targets > 0 then
-                wallbangParams.FilterDescendantsInstances = targets
-                local results = {}
-                local anyHit = false
-                for i, dir in ipairs(a3) do
-                    local hit = S.Workspace:Raycast(origin, dir, wallbangParams)
-                    if hit and hit.Instance then
-                        local model = hit.Instance:FindFirstAncestorOfClass("Model")
-                        local hum = model and model:FindFirstChildOfClass("Humanoid")
-                        if hum and hum.Health > 0 then
-                            local wbOrigin = findWallbangOrigin(origin, hit.Position, model)
-                            if wbOrigin then
-                                origin = wbOrigin
-                                if State.LastShotTarget then
-                                    State.LastShotTarget.ShotOrigin = wbOrigin
+        local castResults = oldCastRays(a1, origin, a3, a4, a5)
+
+        if Config.Wallbang and a1 == LocalPlayer and typeof(a3) == "table" and typeof(castResults) == "table" then
+            local firstHitTagged = castResults[1] and castResults[1].taggedHumanoid
+            if not firstHitTagged then
+                local targets = collectWallbangTargets()
+                if #targets > 0 then
+                    wallbangParams.FilterDescendantsInstances = targets
+                    for i, dir in ipairs(a3) do
+                        local hit = S.Workspace:Raycast(origin, dir, wallbangParams)
+                        if hit and hit.Instance then
+                            local model = hit.Instance:FindFirstAncestorOfClass("Model")
+                            local hum = model and model:FindFirstChildOfClass("Humanoid")
+                            if hum and hum.Health > 0 then
+                                local wbOrigin = findWallbangOrigin(origin, hit.Position, model, false)
+                                if wbOrigin then
+                                    origin = wbOrigin
+                                    if silentTarget then
+                                        silentTarget.ShotOrigin = wbOrigin
+                                    elseif i == 1 then
+                                        State.LastManualWallbang = {
+                                            Origin    = wbOrigin,
+                                            AimPos    = hit.Position,
+                                            Humanoid  = hum,
+                                            Part      = hit.Instance,
+                                            Timestamp = os.clock(),
+                                        }
+                                    end
+                                    castResults[i] = {
+                                        position       = hit.Position,
+                                        normal         = hit.Normal,
+                                        instance       = hit.Instance,
+                                        taggedHumanoid = hum,
+                                    }
                                 end
-                                anyHit = true
-                                results[i] = {
-                                    position       = hit.Position,
-                                    normal         = hit.Normal,
-                                    instance       = hit.Instance,
-                                    taggedHumanoid = hum,
-                                }
                             end
                         end
                     end
-                    if not results[i] then
-                        results[i] = {
-                            position = origin + dir,
-                            normal   = -dir.Unit,
-                        }
-                    end
-                end
-                if anyHit then
-                    castResults = results
                 end
             end
-        end
-
-        if not castResults then
-            castResults = oldCastRays(a1, origin, a3, a4, a5)
         end
 
         if a1 == LocalPlayer and typeof(castResults) == "table" then
@@ -4760,13 +5589,33 @@ end)()
                             end
 
                             if target and target.Part and target.Humanoid and target.Humanoid.Health > 0 then
+                                local baseShotOrigin = shotOrigin
                                 if (inThirdPerson or Config.Wallbang) and target.ShotOrigin then
                                     shotOrigin = target.ShotOrigin
                                 end
-                                local hitPos = getPredictedPosition(target.Part, target.Character, shotOrigin)
-                                local delta = hitPos - shotOrigin
+                                local partPos = target.Part.Position
+                                if Config.Wallbang and State.FindWallbangOrigin and State.GameClearShot then
+                                    if not State.GameClearShot(shotOrigin, partPos, target.Character, true) then
+                                        local wbOrigin = State.FindWallbangOrigin(baseShotOrigin, partPos, target.Character, false)
+                                        if wbOrigin then
+                                            shotOrigin = wbOrigin
+                                        end
+                                    end
+                                end
+                                local aimPos = getPredictedPosition(target.Part, target.Character, shotOrigin)
+                                if Config.Wallbang and State.GameClearShot and not State.GameClearShot(shotOrigin, aimPos, target.Character, false) then
+                                    aimPos = partPos
+                                end
+                                -- Keep reported hit position anchored inside the target hitbox so distant server checks accept it
+                                local hitPos = partPos
+                                local predDelta = aimPos - partPos
+                                local halfSize = math.max(target.Part.Size.X, target.Part.Size.Y, target.Part.Size.Z) * 0.45
+                                if predDelta.Magnitude > 0.001 then
+                                    hitPos = partPos + predDelta.Unit * math.min(predDelta.Magnitude, halfSize)
+                                end
+                                local delta = aimPos - shotOrigin
                                 if delta.Magnitude > 0.001 then
-                                    args[3] = CFrame.lookAt(shotOrigin, hitPos)
+                                    args[3] = CFrame.lookAt(shotOrigin, aimPos)
 
                                     if typeof(args[4]) ~= "table" then args[4] = {} end
                                     if typeof(args[5]) ~= "table" then args[5] = {} end
@@ -4774,7 +5623,6 @@ end)()
                                     args[5]["1"] = {
                                         instance = target.Part,
                                         position = hitPos,
-                                        normal   = (shotOrigin - hitPos).Unit,
                                     }
 
                                     if Config.DefensiveDT then
@@ -4786,6 +5634,25 @@ end)()
                                         end
                                     end
 
+                                    fixNamecall(method)
+                                    return oldNamecall(self, unpack(args))
+                                end
+                            end
+                        end
+
+                        if Config.Wallbang and State.LastManualWallbang and (os.clock() - State.LastManualWallbang.Timestamp) <= 0.15 then
+                            local wb = State.LastManualWallbang
+                            if wb.Origin and wb.AimPos and wb.Humanoid and wb.Humanoid.Health > 0 and wb.Part then
+                                local wbDelta = wb.AimPos - wb.Origin
+                                if wbDelta.Magnitude > 0.001 then
+                                    args[3] = CFrame.lookAt(wb.Origin, wb.AimPos)
+                                    if typeof(args[4]) ~= "table" then args[4] = {} end
+                                    if typeof(args[5]) ~= "table" then args[5] = {} end
+                                    args[4]["1"] = wb.Humanoid
+                                    args[5]["1"] = {
+                                        instance = wb.Part,
+                                        position = wb.AimPos,
+                                    }
                                     fixNamecall(method)
                                     return oldNamecall(self, unpack(args))
                                 end
@@ -4814,6 +5681,14 @@ end)()
     local wasGrounded = false
     local lastEdgeJumpTime = 0
     local lastAutoJumpSpamTime = 0
+    local pixelSurfStartTime = 0
+    local pixelSurfLastDip = 0
+    local pixelSurfPauseUntil = 0
+    local PIXEL_SURF_DIRS = {
+        Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
+        Vector3.new(0.707, 0, 0.707), Vector3.new(-0.707, 0, 0.707),
+        Vector3.new(0.707, 0, -0.707), Vector3.new(-0.707, 0, -0.707),
+    }
     local noclipModifiedParts = setmetatable({}, {__mode = "k"})
     local flyBV, flyBG = nil, nil
     local cachedMoveChar = nil
@@ -5028,28 +5903,79 @@ end)()
             end
             wasGrounded = grounded
 
-            if Config.PixelSurf and isAir and vel.Y < 2 then
+            if Config.PixelSurf and not Config.Fly and isAir and vel.Y < 2 then
+                local nowPS = os.clock()
                 movRayParams.FilterDescendantsInstances = {char, CurrentCamera}
+                local bestDist = math.huge
                 local wallNormal = nil
-                for _, d in ipairs({
-                    Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
-                    Vector3.new(0.707, 0, 0.707), Vector3.new(-0.707, 0, 0.707),
-                    Vector3.new(0.707, 0, -0.707), Vector3.new(-0.707, 0, -0.707),
-                }) do
-                    local hit = S.Workspace:Raycast(root.Position - Vector3.new(0, 0.5, 0), d * 2.1, movRayParams)
-                    if hit and hit.Instance and hit.Instance.CanCollide then
-                        wallNormal = hit.Normal
-                        break
+                local originPos = root.Position - Vector3.new(0, 0.5, 0)
+                for _, d in ipairs(PIXEL_SURF_DIRS) do
+                    local hit = S.Workspace:Raycast(originPos, d * 2.25, movRayParams)
+                    if hit and hit.Instance and hit.Instance.CanCollide and math.abs(hit.Normal.Y) < 0.3 then
+                        if hit.Distance < bestDist then
+                            bestDist = hit.Distance
+                            wallNormal = Vector3.new(hit.Normal.X, 0, hit.Normal.Z)
+                            if wallNormal.Magnitude > 0.01 then
+                                wallNormal = wallNormal.Unit
+                            else
+                                wallNormal = nil
+                            end
+                        end
                     end
                 end
-                if wallNormal then
-                    local flatVel = Vector3.new(vel.X, 0, vel.Z)
-                    local alongWall = flatVel - wallNormal * flatVel:Dot(wallNormal)
-                    root.AssemblyLinearVelocity = Vector3.new(alongWall.X, 0, alongWall.Z)
+                local moveDir = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+                local flatVel = Vector3.new(vel.X, 0, vel.Z)
+                if wallNormal and (moveDir.Magnitude > 0.05 or flatVel.Magnitude > 2.5) then
+                    if nowPS >= pixelSurfPauseUntil then
+                        if pixelSurfStartTime == 0 then
+                            pixelSurfStartTime = nowPS
+                            pixelSurfLastDip = nowPS
+                        end
+                        local surfDur = nowPS - pixelSurfStartTime
+                        if surfDur >= 2.6 then
+                            -- Brief drop resets server airtime hover checks on long wall surfs
+                            pixelSurfPauseUntil = nowPS + 0.18
+                            pixelSurfStartTime = 0
+                            pixelSurfLastDip = 0
+                        else
+                            local sinceDip = nowPS - pixelSurfLastDip
+                            local targetY
+                            if sinceDip >= 0.55 then
+                                if sinceDip >= 0.62 then
+                                    pixelSurfLastDip = nowPS
+                                    targetY = -2.2
+                                else
+                                    targetY = math.min(vel.Y, -6.5)
+                                end
+                            else
+                                targetY = -2.2 - math.min(surfDur * 0.6, 1.4)
+                            end
+                            local alongWall = flatVel - wallNormal * flatVel:Dot(wallNormal)
+                            if moveDir.Magnitude > 0.05 then
+                                local moveAlong = moveDir - wallNormal * moveDir:Dot(wallNormal)
+                                if moveAlong.Magnitude > 0.05 then
+                                    local baseSpd = (hum.WalkSpeed and hum.WalkSpeed > 0) and hum.WalkSpeed or 24
+                                    local goalSpd = math.max(alongWall.Magnitude, math.min(baseSpd, 26))
+                                    alongWall = moveAlong.Unit * goalSpd - wallNormal * 0.85
+                                end
+                            end
+                            root.AssemblyLinearVelocity = Vector3.new(alongWall.X, targetY, alongWall.Z)
+                        end
+                    end
+                else
+                    pixelSurfStartTime = 0
+                    pixelSurfLastDip = 0
                 end
+            else
+                pixelSurfStartTime = 0
+                pixelSurfLastDip = 0
+                if grounded then pixelSurfPauseUntil = 0 end
             end
         else
             wasGrounded = false
+            pixelSurfStartTime = 0
+            pixelSurfLastDip = 0
+            pixelSurfPauseUntil = 0
             if flyBV or flyBG then clearFly() end
         end
 
@@ -5141,6 +6067,350 @@ end)()
         return baseYaw
     end
 
+    local BLUR_FX_NAMES = { "GameBlur", "TransitionBlur", "Blur", "BlurUi", "BlurLoad", "DailyRewardsBlur" }
+    local KNOWN_SAFE_GUIS = {
+        AdminCommands = true, Cmdr = true, Crosshair = true, FFAOverlay = true,
+        KillcamGui = true, KillLogGui = true, LeaveGui = true, LevelUpScreen = true,
+        LobbyPadList = true, LobbyTouchGui = true, MainUI = true, ResizeHandleTemplate = true,
+        ReticleGui = true, SoftShutdown = true, UIStrokeScaler = true, BlasterGui = true,
+        BlasterGuiOLD091342 = true, PlayerHealth = true, BlasterTouchGui = true,
+        DamageIndicatorScreen = true, AimAssistDebugGui = true, TouchGui = true,
+        Backpack = true, Chat = true, BubbleChat = true, Freecam = true,
+    }
+    local hiddenEffectGuis = setmetatable({}, { __mode = "k" })
+    local hiddenEffectObjs = setmetatable({}, { __mode = "k" })
+    local hookedPlayerGui, hookedLighting, hookedSoundService = nil, false, false
+    local hookedFxCam, hookedFxChar = nil, nil
+    local scannedScreenFxOn, scannedKillSoundsOn = false, false
+    local cachedSavedFOV, cachedMainUI, cachedFovChar, cachedFovHum = nil, nil, nil, nil
+    local hookedSounds = setmetatable({}, { __mode = "k" })
+    local hookedBlurObjs = setmetatable({}, { __mode = "k" })
+
+    local function isEffectAssetName(nameLower)
+        return nameLower:find("speedline", 1, true) ~= nil
+            or nameLower:find("speedfx", 1, true) ~= nil
+            or nameLower:find("speedeffect", 1, true) ~= nil
+            or nameLower:find("speedoverlay", 1, true) ~= nil
+            or nameLower:find("windline", 1, true) ~= nil
+            or nameLower:find("windfx", 1, true) ~= nil
+            or nameLower:find("strafefx", 1, true) ~= nil
+            or nameLower:find("strafe", 1, true) ~= nil
+            or nameLower:find("vignette", 1, true) ~= nil
+            or nameLower:find("motionblur", 1, true) ~= nil
+            or nameLower:find("radial", 1, true) ~= nil
+            or nameLower:find("streak", 1, true) ~= nil
+            or nameLower:find("speed", 1, true) ~= nil
+            or nameLower:find("rush", 1, true) ~= nil
+    end
+
+    local function isProtectedHUDGui(obj)
+        local p = obj
+        while p and p:IsA("Instance") do
+            local n = p.Name
+            if n == "DeathScreen" or n == "Leaderboard" or n == "KillFeed"
+                or n == "HealthBar" or n == "BlasterReload" or n == "Hitmarker"
+                or n == "crossHair" or n == "Frames" or n == "TouchGui"
+                or n == "LobbyTouchGui" or n == "BlasterTouchGui"
+                or n:find("Essnce", 1, true) or n:find("Hysteria", 1, true) then
+                return true
+            end
+            p = p.Parent
+        end
+        return false
+    end
+
+    local function isHitOrHeadshotSound(snd)
+        if not snd or not snd:IsA("Sound") then return false end
+        if snd:GetAttribute("EssnceCustomHitSound") == true then return false end
+        local n = string.lower(snd.Name)
+        if n == "essncecustomhitsound" or string.sub(n, 1, 10) == "essncetpl_" then return false end
+        return n == "localhitsound"
+            or n == "localheadshoot"
+            or n == "localknifehitsound"
+            or n == "localknifekillsound"
+            or n == "localknifekillfallbacksound"
+            or n == "eliminatedsound"
+            or n:find("hitsound", 1, true) ~= nil
+            or n:find("headshoot", 1, true) ~= nil
+            or n:find("headshot", 1, true) ~= nil
+            or n:find("hitmarker", 1, true) ~= nil
+    end
+
+    local function suppressLightingObj(obj)
+        if not Config.RemoveScreenEffects or not obj then return end
+        if obj:IsA("BlurEffect") then
+            if obj.Size ~= 0 then obj.Size = 0 end
+            if not hookedBlurObjs[obj] then
+                hookedBlurObjs[obj] = true
+                obj:GetPropertyChangedSignal("Size"):Connect(function()
+                    if Config.RemoveScreenEffects and obj.Size ~= 0 then
+                        obj.Size = 0
+                    end
+                end)
+            end
+        elseif obj:IsA("DepthOfFieldEffect") and obj.Enabled then
+            if hiddenEffectObjs[obj] == nil then hiddenEffectObjs[obj] = true end
+            obj.Enabled = false
+        end
+    end
+
+    local function suppressCameraObj(c)
+        if not Config.RemoveScreenEffects or not c then return end
+        if c:IsA("BlurEffect") or c:IsA("DepthOfFieldEffect") then
+            suppressLightingObj(c)
+        elseif c ~= State.CustomSelfModelInst
+            and string.sub(c.Name, -3) ~= "_VM"
+            and not c.Name:find("Essnce", 1, true)
+            and not c.Name:find("ModelChanger", 1, true)
+            and not c.Name:find("ViewModel", 1, true) then
+            if (c:IsA("ParticleEmitter") or c:IsA("Beam") or c:IsA("Trail")) and c.Enabled then
+                if hiddenEffectObjs[c] == nil then hiddenEffectObjs[c] = true end
+                c.Enabled = false
+            end
+            for _, fx in ipairs(c:GetDescendants()) do
+                if (fx:IsA("ParticleEmitter") or fx:IsA("Beam") or fx:IsA("Trail")) and fx.Enabled then
+                    if hiddenEffectObjs[fx] == nil then hiddenEffectObjs[fx] = true end
+                    fx.Enabled = false
+                end
+            end
+        end
+    end
+
+    local function suppressCharEffectObj(desc)
+        if not Config.RemoveScreenEffects or not desc then return end
+        if (desc:IsA("ParticleEmitter") or desc:IsA("Beam") or desc:IsA("Trail")) and desc.Enabled then
+            local nl = string.lower(desc.Name)
+            local pl = desc.Parent and string.lower(desc.Parent.Name) or ""
+            if isEffectAssetName(nl) or isEffectAssetName(pl) or nl == "lines1" then
+                if hiddenEffectObjs[desc] == nil then hiddenEffectObjs[desc] = true end
+                desc.Enabled = false
+            end
+        end
+    end
+
+    local function muteHitSoundInstance(snd)
+        if not snd or not snd:IsA("Sound") then return end
+        if not hookedSounds[snd] and isHitOrHeadshotSound(snd) then
+            hookedSounds[snd] = true
+            snd:GetPropertyChangedSignal("Playing"):Connect(function()
+                if Config.RemoveKillSounds and snd.Playing then
+                    snd.Volume = 0
+                    pcall(function() snd:Stop() end)
+                end
+            end)
+        end
+        if Config.RemoveKillSounds and isHitOrHeadshotSound(snd) then
+            snd.Volume = 0
+            pcall(function() snd:Stop() end)
+            task.defer(function()
+                if Config.RemoveKillSounds and snd and snd.Parent then
+                    snd.Volume = 0
+                    pcall(function() snd:Stop() end)
+                end
+            end)
+        end
+    end
+
+    local function suppressGuiChild(child)
+        if not Config.RemoveScreenEffects or not child then return end
+        if child.Name == "Death" and child:IsA("ScreenGui") then
+            child.Enabled = false
+            task.defer(function()
+                if child and child.Parent then
+                    pcall(function() child:Destroy() end)
+                end
+            end)
+            return
+        end
+        if child:IsA("ScreenGui") then
+            local nl = string.lower(child.Name)
+            if nl:find("essnce", 1, true) or nl:find("hysteria", 1, true) then return end
+            local shouldHide = isEffectAssetName(nl) or nl == "speed" or nl == "wind"
+            if not shouldHide and not KNOWN_SAFE_GUIS[child.Name] then
+                local hasControls = child:FindFirstChildWhichIsA("TextButton", true)
+                    or child:FindFirstChildWhichIsA("ImageButton", true)
+                    or child:FindFirstChildWhichIsA("TextBox", true)
+                if not hasControls and child:FindFirstChildWhichIsA("ImageLabel", true) then
+                    shouldHide = true
+                end
+            end
+            if shouldHide and child.Enabled then
+                if hiddenEffectGuis[child] == nil then
+                    hiddenEffectGuis[child] = child.Enabled
+                end
+                child.Enabled = false
+            end
+        elseif (child:IsA("ImageLabel") or child:IsA("Frame") or child:IsA("CanvasGroup")) and not isProtectedHUDGui(child) then
+            local nl = string.lower(child.Name)
+            if isEffectAssetName(nl) and child.Visible then
+                if hiddenEffectObjs[child] == nil then
+                    hiddenEffectObjs[child] = true
+                end
+                child.Visible = false
+            end
+        end
+    end
+
+    local function restoreSuppressedEffects()
+        for gui, orig in pairs(hiddenEffectGuis) do
+            if gui and gui.Parent then
+                pcall(function() gui.Enabled = orig end)
+            end
+        end
+        table.clear(hiddenEffectGuis)
+        for obj, orig in pairs(hiddenEffectObjs) do
+            if obj and obj.Parent then
+                pcall(function()
+                    if obj:IsA("GuiObject") then
+                        obj.Visible = orig
+                    elseif obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail") or obj:IsA("PostEffect") then
+                        obj.Enabled = orig
+                    end
+                end)
+            end
+        end
+        table.clear(hiddenEffectObjs)
+    end
+
+    local function enforceNoScreenEffectsFOV(char)
+        if not Config.RemoveScreenEffects or not CurrentCamera then return end
+        if LocalPlayer:GetAttribute("IsAiming") == true then return end
+        if not cachedMainUI or not cachedMainUI.Parent then
+            local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            cachedMainUI = pg and pg:FindFirstChild("MainUI")
+        end
+        if cachedMainUI and cachedMainUI:GetAttribute("InspectPreviewActive") == true then return end
+        if not cachedSavedFOV or not cachedSavedFOV.Parent then
+            cachedSavedFOV = LocalPlayer:FindFirstChild("SavedFOV")
+        end
+        local baseFov = math.clamp(tonumber(cachedSavedFOV and cachedSavedFOV.Value) or 85, 70, 105)
+        if cachedFovChar ~= char then
+            cachedFovChar = char
+            cachedFovHum = char and char:FindFirstChildOfClass("Humanoid") or nil
+        end
+        local hum = cachedFovHum
+        if LocalPlayer:GetAttribute("IsSliding") == true
+            or LocalPlayer:GetAttribute("IsSprinting") == true
+            or (tonumber(LocalPlayer:GetAttribute("MomentumBonus")) or 0) > 0
+            or (hum and hum.Health <= 0)
+            or math.abs(CurrentCamera.FieldOfView - baseFov) > 0.25 then
+            CurrentCamera.FieldOfView = baseFov
+        end
+    end
+
+    local function ensureGlobalEffectHooks()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if pg and hookedPlayerGui ~= pg then
+            hookedPlayerGui = pg
+            pg.ChildAdded:Connect(suppressGuiChild)
+            pg.DescendantAdded:Connect(function(desc)
+                suppressGuiChild(desc)
+                if Config.RemoveKillSounds and desc:IsA("Sound") then muteHitSoundInstance(desc) end
+            end)
+        end
+        if not hookedSoundService then
+            hookedSoundService = true
+            S.SoundService.DescendantAdded:Connect(function(desc)
+                if desc:IsA("Sound") and Config.RemoveKillSounds then
+                    muteHitSoundInstance(desc)
+                end
+            end)
+        end
+        if not hookedLighting then
+            hookedLighting = true
+            S.Lighting.ChildAdded:Connect(suppressLightingObj)
+        end
+    end
+
+    local function enforceNoScreenEffects(char)
+        if Config.RemoveScreenEffects or Config.RemoveKillSounds then
+            ensureGlobalEffectHooks()
+        end
+
+        if Config.RemoveKillSounds then
+            if not scannedKillSoundsOn then
+                scannedKillSoundsOn = true
+                for _, desc in ipairs(S.SoundService:GetDescendants()) do
+                    if desc:IsA("Sound") then
+                        muteHitSoundInstance(desc)
+                    end
+                end
+            end
+        else
+            scannedKillSoundsOn = false
+        end
+
+        if not Config.RemoveScreenEffects then
+            if scannedScreenFxOn then
+                scannedScreenFxOn = false
+                restoreSuppressedEffects()
+            end
+            return
+        end
+
+        local needFullScan = not scannedScreenFxOn
+        if needFullScan then
+            scannedScreenFxOn = true
+            local pg = hookedPlayerGui or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            if pg then
+                for _, child in ipairs(pg:GetChildren()) do
+                    suppressGuiChild(child)
+                end
+                for _, desc in ipairs(pg:GetDescendants()) do
+                    if (desc:IsA("ImageLabel") or desc:IsA("Frame") or desc:IsA("CanvasGroup")) and desc.Visible then
+                        suppressGuiChild(desc)
+                    end
+                end
+            end
+            for _, fxName in ipairs(BLUR_FX_NAMES) do
+                suppressLightingObj(S.Lighting:FindFirstChild(fxName))
+            end
+            for _, child in ipairs(S.Lighting:GetChildren()) do
+                suppressLightingObj(child)
+            end
+        end
+
+        if CurrentCamera and hookedFxCam ~= CurrentCamera then
+            hookedFxCam = CurrentCamera
+            CurrentCamera.ChildAdded:Connect(suppressCameraObj)
+            for _, c in ipairs(CurrentCamera:GetChildren()) do
+                suppressCameraObj(c)
+            end
+        elseif needFullScan and CurrentCamera then
+            for _, c in ipairs(CurrentCamera:GetChildren()) do
+                suppressCameraObj(c)
+            end
+        end
+
+        if char and hookedFxChar ~= char then
+            hookedFxChar = char
+            char.DescendantAdded:Connect(function(desc)
+                suppressCharEffectObj(desc)
+                if Config.RemoveKillSounds and desc:IsA("Sound") then
+                    muteHitSoundInstance(desc)
+                end
+            end)
+            for _, desc in ipairs(char:GetDescendants()) do
+                suppressCharEffectObj(desc)
+            end
+        elseif needFullScan and char then
+            for _, desc in ipairs(char:GetDescendants()) do
+                suppressCharEffectObj(desc)
+            end
+        end
+
+        enforceNoScreenEffectsFOV(char)
+    end
+
+    pcall(function() S.RunService:UnbindFromRenderStep("EssnceNoEffectsPost") end)
+    S.RunService:BindToRenderStep("EssnceNoEffectsPost", Enum.RenderPriority.Last.Value + 4900, function()
+        if Config.RemoveScreenEffects then
+            CurrentCamera = S.Workspace.CurrentCamera
+            enforceNoScreenEffectsFOV(LocalPlayer.Character)
+        end
+    end)
+
+    local mcMomentumRef, mcMomentumLastScan, mcOrigMomentum = nil, 0, nil
     S.RunService.RenderStepped:Connect(function(dt)
         CurrentCamera = S.Workspace.CurrentCamera
         local char = LocalPlayer.Character
@@ -5228,6 +6498,7 @@ end)()
         pcall(updateESPRender)
         pcall(updateChinaHat)
         pcall(updateAutoPeekVisuals)
+        pcall(enforceNoScreenEffects, char)
 
         if Config.NoCameraShake or Config.NoRecoil then
             pcall(function()
@@ -5361,15 +6632,119 @@ end)()
             end
         end
 
-        if Config.FastStrafe and char then
-            local hum  = char:FindFirstChildOfClass("Humanoid")
-            if root and hum and hum.Health > 0 and hum.MoveDirection.Magnitude > 0 then
-                local state = hum:GetState()
-                if state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping then
-                    local dir = hum.MoveDirection.Unit
-                    local currentY = root.AssemblyLinearVelocity.Y
-                    local clampedSpeed = math.min(Config.FastStrafeSpeed, 45)
-                    root.AssemblyLinearVelocity = Vector3.new(dir.X * clampedSpeed, currentY, dir.Z * clampedSpeed)
+        if (not Config.LegitStrafeAssist or Config.FastStrafe) and mcMomentumRef and mcOrigMomentum then
+            local mom = mcMomentumRef
+            if type(mom) == "table" then
+                mom.CHAIN_WINDOW = mcOrigMomentum.CHAIN_WINDOW
+                mom.DECAY = mcOrigMomentum.DECAY
+                mom.BHOP_STEPS = mcOrigMomentum.BHOP_STEPS
+            end
+            mcOrigMomentum = nil
+        end
+
+        if (Config.FastStrafe or Config.LegitStrafeAssist) and not Config.Fly and not Config.Noclip and not Config.AirStuckEnabled and char then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health > 0 and not root.Anchored and not hum.Sit
+                and LocalPlayer:GetAttribute("RoundCountdownActive") ~= true
+                and LocalPlayer:GetAttribute("IsSliding") ~= true
+                and hum.WalkSpeed > 12
+                and hum.MoveDirection.Magnitude > 0.05 then
+                local safeDt = math.clamp(dt or 0.016, 0.001, 0.05)
+                local nowClk = os.clock()
+                if not mcMomentumRef and nowClk - mcMomentumLastScan >= 2 then
+                    mcMomentumLastScan = nowClk
+                    if type(getgc) == "function" then
+                        pcall(function()
+                            for _, v in ipairs(getgc(true)) do
+                                if type(v) == "table" and rawget(v, "BHOP_STEPS") and rawget(v, "SLIDE_CHAIN_BONUSES") and rawget(v, "bonus") ~= nil then
+                                    mcMomentumRef = v
+                                    break
+                                end
+                            end
+                        end)
+                    end
+                end
+                local moveVec = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+                if moveVec.Magnitude > 0.05 then
+                    local wishDir = moveVec.Unit
+                    local vel = root.AssemblyLinearVelocity
+                    local curHoriz = Vector3.new(vel.X, 0, vel.Z)
+                    local curSpeed = curHoriz.Magnitude
+                    local state = hum:GetState()
+                    local isAir = (state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping)
+                    local dirNow = (curSpeed > 0.5) and curHoriz.Unit or wishDir
+                    local angle = math.atan2(dirNow.X * wishDir.Z - dirNow.Z * wishDir.X, dirNow.X * wishDir.X + dirNow.Z * wishDir.Z)
+
+                    if Config.FastStrafe then
+                        if isAir then
+                            local maxTurn = 24.0 * safeDt
+                            local stepAng = math.clamp(angle, -maxTurn, maxTurn)
+                            local ca, sa = math.cos(stepAng), math.sin(stepAng)
+                            local newDir = Vector3.new(dirNow.X * ca - dirNow.Z * sa, 0, dirNow.X * sa + dirNow.Z * ca).Unit
+                            local goalSpd = math.clamp(Config.FastStrafeSpeed or 35, 20, 45)
+                            local dotAlign = dirNow:Dot(wishDir)
+                            if dotAlign < 0 then
+                                goalSpd = math.min(goalSpd, math.max(28, curSpeed * 0.95))
+                            end
+                            local newSpd
+                            if curSpeed < goalSpd then
+                                newSpd = math.min(goalSpd, curSpeed + 135 * safeDt)
+                            else
+                                newSpd = math.max(goalSpd, curSpeed - 35 * safeDt)
+                            end
+                            local mom = mcMomentumRef
+                            if type(mom) == "table" and type(mom.bonus) == "number" then
+                                mom.bonus = math.clamp(newSpd - 26, 0, 19)
+                            end
+                            root.AssemblyLinearVelocity = Vector3.new(newDir.X * newSpd, vel.Y, newDir.Z * newSpd)
+                        end
+                    elseif Config.LegitStrafeAssist then
+                        local strength = math.clamp((Config.LegitStrafeStrength or 50) / 100, 0.1, 1)
+                        local mom = mcMomentumRef
+                        if type(mom) == "table" then
+                            if not mcOrigMomentum then
+                                mcOrigMomentum = {
+                                    CHAIN_WINDOW = mom.CHAIN_WINDOW or 0.2,
+                                    DECAY = mom.DECAY or 16,
+                                    BHOP_STEPS = mom.BHOP_STEPS,
+                                    lastStrength = -1,
+                                    tunedSteps = nil,
+                                }
+                            end
+                            if mcOrigMomentum.lastStrength ~= strength then
+                                mcOrigMomentum.lastStrength = strength
+                                mom.CHAIN_WINDOW = (mcOrigMomentum.CHAIN_WINDOW or 0.2) + 0.10 * strength
+                                mom.DECAY = math.max(8, (mcOrigMomentum.DECAY or 16) - 6 * strength)
+                                local baseSteps = mcOrigMomentum.BHOP_STEPS
+                                if type(baseSteps) == "table" then
+                                    local tunedSteps = mcOrigMomentum.tunedSteps or {}
+                                    local stepMult = 1 + 0.35 * strength
+                                    for i, s in ipairs(baseSteps) do
+                                        tunedSteps[i] = math.min(2.25, s * stepMult)
+                                    end
+                                    mcOrigMomentum.tunedSteps = tunedSteps
+                                    mom.BHOP_STEPS = tunedSteps
+                                end
+                            end
+                        end
+                        if isAir and curSpeed > 8 then
+                            local isSprinting = (LocalPlayer:GetAttribute("IsSprinting") == true)
+                            local baseSpeed = isSprinting and 26 or 19
+                            local realBonus = (type(mom) == "table" and type(mom.bonus) == "number") and math.clamp(mom.bonus, 0, 5.0) or 0
+                            local targetSpd = math.min(30.0, baseSpeed + realBonus)
+                            local maxTurn = (2.2 + 2.8 * strength) * safeDt
+                            local stepAng = math.clamp(angle, -maxTurn, maxTurn)
+                            local ca, sa = math.cos(stepAng), math.sin(stepAng)
+                            local newDir = Vector3.new(dirNow.X * ca - dirNow.Z * sa, 0, dirNow.X * sa + dirNow.Z * ca).Unit
+                            local newSpd = curSpeed
+                            if curSpeed < targetSpd then
+                                newSpd = math.min(targetSpd, curSpeed + (10 + 12 * strength) * safeDt)
+                            end
+                            if curSpeed < targetSpd - 0.1 or math.abs(angle) > 0.04 then
+                                root.AssemblyLinearVelocity = Vector3.new(newDir.X * newSpd, vel.Y, newDir.Z * newSpd)
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -7069,6 +8444,7 @@ local function wrn(...) warn("[KnifeVM]", ...) end
 local CFG = {
 	VOLUME = 1,
 	KNIFE_VOLUME = 1.6,
+	REVOLVER_VOLUME = 1.0,
 	SHOT_SOUND_SKIP = 0.471,
 	START_KNIFE = "Karambit",
 	START_SKIN = "doppler",
@@ -7488,7 +8864,7 @@ local function playSound(name, vol, skip)
 		pool.i = pool.i % #pool.list + 1
 		local ps = pool.list[pool.i]
 		pcall(function() ps:Stop() end)
-		ps.Volume = (vol or 0.8) * CFG.VOLUME * (string.find(name, "_Revolver$") and 1 or CFG.KNIFE_VOLUME)
+		ps.Volume = (vol or 0.8) * CFG.VOLUME * (string.find(name, "_Revolver$") and CFG.REVOLVER_VOLUME or CFG.KNIFE_VOLUME)
 		ps.TimePosition = (skip and skip > 0) and skip or 0
 		ps:Play()
 		if isLong then longSound = ps end
@@ -7496,7 +8872,7 @@ local function playSound(name, vol, skip)
 	end
 	local s = Instance.new("Sound")
 	s.SoundId = id
-	s.Volume = (vol or 0.8) * CFG.VOLUME * (string.find(name, "_Revolver$") and 1 or CFG.KNIFE_VOLUME)
+	s.Volume = (vol or 0.8) * CFG.VOLUME * (string.find(name, "_Revolver$") and CFG.REVOLVER_VOLUME or CFG.KNIFE_VOLUME)
 	s.Parent = SoundService
 	if skip and skip > 0 then
 		local function applySkip()
@@ -7861,7 +9237,7 @@ local function saveSettings()
 	pcall(function()
 		writefile(SETTINGS_FILE, HttpService:JSONEncode({
 			ver = 3, on = S.on, knife = S.knife, skin = S.skin, gunSkin = S.gunSkin, glove = GLOVES[S.glove].id, sleeve = S.sleeve,
-			knifeVolume = CFG.KNIFE_VOLUME, shotSkip = CFG.SHOT_SOUND_SKIP, volume = CFG.VOLUME,
+			knifeVolume = CFG.KNIFE_VOLUME, revolverVolume = CFG.REVOLVER_VOLUME, shotSkip = CFG.SHOT_SOUND_SKIP, volume = CFG.VOLUME,
 			rmb = CFG.RMB_MODE, shotMode = CFG.SHOT_SOUND_MODE,
 		}))
 	end)
@@ -7878,6 +9254,7 @@ local function loadSettings()
 		for i, g in ipairs(GLOVES) do if g.id == d.glove then S.glove = i end end
 		if d.sleeve == "CT" or d.sleeve == "T" then S.sleeve = d.sleeve; CFG.SLEEVE_SIDE = d.sleeve end
 		if type(d.knifeVolume) == "number" then CFG.KNIFE_VOLUME = d.knifeVolume end
+		if type(d.revolverVolume) == "number" then CFG.REVOLVER_VOLUME = math.clamp(d.revolverVolume, 0, 5) end
 		if d.ver == 3 and type(d.shotSkip) == "number" then CFG.SHOT_SOUND_SKIP = d.shotSkip end
 		if type(d.volume) == "number" then CFG.VOLUME = d.volume end
 		if d.ver == 3 and (d.rmb == "off" or d.rmb == "visual" or d.rmb == "real") then CFG.RMB_MODE = d.rmb end
@@ -8721,6 +10098,17 @@ function tpState.mirrorCF(c)
 	)
 end
 
+function tpState.mirrorKnifeCF(c)
+	local p = c.Position
+	local vx, vy, vz = c.XVector, c.YVector, c.ZVector
+	return CFrame.fromMatrix(
+		Vector3.new(-p.X, p.Y, p.Z),
+		Vector3.new(-vx.X, vx.Y, vx.Z),
+		Vector3.new(vy.X, -vy.Y, -vy.Z),
+		Vector3.new(-vz.X, vz.Y, vz.Z)
+	)
+end
+
 function tpState.mirrorArmBone(c)
 	local p = c.Position
 	local vx, vy, vz = c.XVector, c.YVector, c.ZVector
@@ -8808,6 +10196,14 @@ local function step(dt)
 				for n, c in pairs(pose) do W[n] = base * c end
 			end
 			local tw = applyArms(rig, armBase, W)
+			local handDelta = Vector3.zero
+			if leftArm then
+				local handRecL = rig.first.hand_l
+				if tw and handRecL and tw[handRecL] and pose.hand_r then
+					local expectedHandPos = (camCF * tpState.mirrorCF(camInv * (base * pose.hand_r))).Position
+					handDelta = tw[handRecL].Position - expectedHandPos
+				end
+			end
 			if gcfg then
 				local handleCF = base * pose.weapon_hand_r * gcfg.bind
 				if not leftArm then
@@ -8824,23 +10220,23 @@ local function step(dt)
 					placeRevolver(obj, handleCF, pose, idle0, S.shown)
 				end
 				muzzleCF = handleCF * CFrame.new(gcfg.muzzle * gcfg.scale)
+				if leftArm then
+					for _, it in ipairs(obj.items) do
+						local mc = camCF * tpState.mirrorCF(camInv * it.mp.CFrame)
+						if handDelta ~= Vector3.zero then mc += handDelta end
+						it.mp.CFrame = mc
+					end
+					if muzzleCF then
+						muzzleCF = camCF * tpState.mirrorCF(camInv * muzzleCF) + handDelta
+					end
+				end
 			else
-				placeKnife(knifeObj, base * pose.weapon_hand_r, pose)
-			end
-			if leftArm then
-				local handDelta = Vector3.zero
-				local handRecL = rig.first.hand_l
-				if tw and handRecL and tw[handRecL] and pose.hand_r then
-					local expectedHandPos = (camCF * tpState.mirrorCF(camInv * (base * pose.hand_r))).Position
-					handDelta = tw[handRecL].Position - expectedHandPos
-				end
-				for _, it in ipairs(obj.items) do
-					local mc = camCF * tpState.mirrorCF(camInv * it.mp.CFrame)
-					if handDelta ~= Vector3.zero then mc += handDelta end
-					it.mp.CFrame = mc
-				end
-				if muzzleCF then
-					muzzleCF = camCF * tpState.mirrorCF(camInv * muzzleCF) + handDelta
+				if leftArm then
+					local knifeHandleCF = camCF * tpState.mirrorKnifeCF(camInv * (base * pose.weapon_hand_r))
+					if handDelta ~= Vector3.zero then knifeHandleCF += handDelta end
+					placeKnife(knifeObj, knifeHandleCF, pose)
+				else
+					placeKnife(knifeObj, base * pose.weapon_hand_r, pose)
 				end
 			end
 
@@ -9006,6 +10402,11 @@ do
 				if rig then applyGlove(rig, GLOVES[S.glove]) end
 				saveSettings()
 		end
+		end,
+		getRevolverVolume = function() return CFG.REVOLVER_VOLUME end,
+		setRevolverVolume = function(v)
+			CFG.REVOLVER_VOLUME = math.clamp(tonumber(v) or 1, 0, 5)
+			saveSettings()
 		end,
 	}
 end
@@ -9288,8 +10689,7 @@ end)
         WeaponSection:Divider()
         WeaponSection:Toggle({ Name = "No Recoil", Default = Config.NoRecoil, Callback = function(v) Config.NoRecoil = v; if State.ActiveController then applyWeaponMods(State.ActiveController) end end })
         WeaponSection:Toggle({ Name = "No Spread", Default = Config.NoSpread, Callback = function(v) Config.NoSpread = v; if State.ActiveController then applyWeaponMods(State.ActiveController) end end })
-        WeaponSection:Toggle({ Name = "Wallbang (bugged)", Default = Config.Wallbang, Callback = function(v) Config.Wallbang = v end })
-        WeaponSection:Slider({ Name = "Wallbang Offset", Min = 1, Max = 10, Default = Config.WallbangOffset, Suffix = "st", Callback = function(v) Config.WallbangOffset = v end })
+        WeaponSection:Toggle({ Name = "Wallbang", Default = Config.Wallbang, Callback = function(v) Config.Wallbang = v end })
         WeaponSection:Toggle({ Name = "No Camera Shake", Default = Config.NoCameraShake, Callback = function(v) Config.NoCameraShake = v end })
         WeaponSection:Toggle({ Name = "No Shoot Anim", Default = Config.NoShootAnim, Callback = function(v) Config.NoShootAnim = v end })
         WeaponSection:Divider()
@@ -9397,6 +10797,7 @@ end)
         HysteriaWidgetsSection:Toggle({ Name = "Hitlogs", Default = Config.WidgetHitlogs, Callback = function(v) Config.WidgetHitlogs = v end })
         HysteriaWidgetsSection:Toggle({ Name = "Slowed", Default = Config.WidgetSlowed, Callback = function(v) Config.WidgetSlowed = v end })
         HysteriaWidgetsSection:Toggle({ Name = "Manual Arrows", Default = Config.WidgetManualArrows, Callback = function(v) Config.WidgetManualArrows = v end })
+        createColorPickerControl(HysteriaWidgetsSection, "Accent Color", "WidgetAccentColor")
     end)()
 
     ;(function()
@@ -9442,17 +10843,129 @@ end)
                     Config.VMNoBobSway = v
                 end
             })
+            ModelsSection:Slider({
+                Name = "Revolver Volume",
+                Min = 0,
+                Max = 300,
+                Default = math.round((SK.getRevolverVolume and SK.getRevolverVolume() or 1) * 100),
+                Suffix = "%",
+                Callback = function(v)
+                    if SK.setRevolverVolume then SK.setRevolverVolume(v / 100) end
+                end
+            })
 
-            local KnifeSection = SkinsTab:Section({ Name = "Knife", Icon = "star", Side = 1 })
+            local KnifeSection = SkinsTab:Section({ Name = "Custom Knife", Icon = "star", Side = 1 })
             KnifeSection:Dropdown({ Name = "Knife Model", Options = SK.knifeNames, Default = SK.getKnife(), Callback = function(v) local n = extractDropdownString(v); if n then SK.setKnife(n) end end })
             KnifeSection:Dropdown({ Name = "Knife Skin", Options = SK.skinNames, Default = SK.getSkin(), Callback = function(v) local n = extractDropdownString(v); if n then SK.setSkin(n) end end })
 
-            local RevolverSection = SkinsTab:Section({ Name = "Revolver", Icon = "star", Side = 2 })
+            local RevolverSection = SkinsTab:Section({ Name = "Custom Revolver", Icon = "star", Side = 1 })
             RevolverSection:Dropdown({ Name = "Revolver Skin", Options = SK.gunSkinNames, Default = SK.getGunSkin(), Callback = function(v) local n = extractDropdownString(v); if n then SK.setGunSkin(n) end end })
 
-            local HandsSection = SkinsTab:Section({ Name = "Hands", Icon = "star", Side = 2 })
+            local HandsSection = SkinsTab:Section({ Name = "Custom Hands", Icon = "star", Side = 1 })
             HandsSection:Dropdown({ Name = "Gloves", Options = SK.gloveNames, Default = SK.getGlove(), Callback = function(v) local n = extractDropdownString(v); if n then SK.setGlove(n) end end })
             HandsSection:Dropdown({ Name = "Sleeves", Options = SK.sleeveNames, Default = SK.getSleeve(), Callback = function(v) local n = extractDropdownString(v); if n then SK.setSleeve(n) end end })
+        end
+
+        do
+            local gkAPI = State.GameKnifeAPI
+            local gkOptions = (gkAPI and gkAPI.getOptions and gkAPI.getOptions()) or { "Knife" }
+            if (not Config.GameKnifeModel or Config.GameKnifeModel == "Default" or not table.find(gkOptions, Config.GameKnifeModel)) and gkOptions[1] then
+                Config.GameKnifeModel = gkOptions[1]
+            end
+            local GameKnifeSection = SkinsTab:Section({ Name = "Game Knife Changer", Icon = "star", Side = 2 })
+            GameKnifeSection:Toggle({
+                Name = "Enable Game Knife Changer",
+                Default = Config.GameKnifeChangerEnabled,
+                Callback = function(v)
+                    Config.GameKnifeChangerEnabled = v
+                    if gkAPI and gkAPI.refresh then gkAPI.refresh() end
+                end
+            })
+            GameKnifeSection:Dropdown({
+                Name = "Game Knife",
+                Options = gkOptions,
+                Default = Config.GameKnifeModel,
+                Callback = function(v)
+                    local n = extractDropdownString(v)
+                    if n then
+                        Config.GameKnifeModel = n
+                        if gkAPI and gkAPI.refresh then gkAPI.refresh() end
+                    end
+                end
+            })
+            GameKnifeSection:Toggle({
+                Name = "Enable Game Knife Skin",
+                Default = Config.GameKnifeSkinEnabled,
+                Callback = function(v)
+                    Config.GameKnifeSkinEnabled = v
+                    if gkAPI and gkAPI.refreshSkins then gkAPI.refreshSkins() end
+                end
+            })
+
+            local GameKnifeSkinsSection = SkinsTab:Section({ Name = "Game Knife Skins", Icon = "star", Side = 2 })
+            local karambitSkinOptions = (gkAPI and gkAPI.getKarambitSkinOptions and gkAPI.getKarambitSkinOptions()) or { "Default" }
+            local m9SkinOptions = (gkAPI and gkAPI.getM9SkinOptions and gkAPI.getM9SkinOptions()) or { "Default" }
+            local butterflySkinOptions = (gkAPI and gkAPI.getButterflySkinOptions and gkAPI.getButterflySkinOptions()) or { "Default" }
+
+            GameKnifeSkinsSection:Dropdown({
+                Name = "Karambit Skin",
+                Options = karambitSkinOptions,
+                Default = Config.GameKarambitSkin,
+                Callback = function(v)
+                    local n = extractDropdownString(v)
+                    if n then
+                        Config.GameKarambitSkin = n
+                        if gkAPI and gkAPI.refreshSkins then gkAPI.refreshSkins() end
+                    end
+                end
+            })
+            GameKnifeSkinsSection:Dropdown({
+                Name = "M9 Bayonet Skin",
+                Options = m9SkinOptions,
+                Default = Config.GameM9Skin,
+                Callback = function(v)
+                    local n = extractDropdownString(v)
+                    if n then
+                        Config.GameM9Skin = n
+                        if gkAPI and gkAPI.refreshSkins then gkAPI.refreshSkins() end
+                    end
+                end
+            })
+            GameKnifeSkinsSection:Dropdown({
+                Name = "Butterfly Skin",
+                Options = butterflySkinOptions,
+                Default = Config.GameButterflySkin,
+                Callback = function(v)
+                    local n = extractDropdownString(v)
+                    if n then
+                        Config.GameButterflySkin = n
+                        if gkAPI and gkAPI.refreshSkins then gkAPI.refreshSkins() end
+                    end
+                end
+            })
+
+            local gdSkinOptions = (gkAPI and gkAPI.getDeagleSkinOptions and gkAPI.getDeagleSkinOptions()) or { "Classic" }
+            local GameDeagleSection = SkinsTab:Section({ Name = "Game Deagle Skins", Icon = "star", Side = 2 })
+            GameDeagleSection:Toggle({
+                Name = "Enable Game Deagle Skin",
+                Default = Config.GameDeagleSkinEnabled,
+                Callback = function(v)
+                    Config.GameDeagleSkinEnabled = v
+                    if gkAPI and gkAPI.refreshSkins then gkAPI.refreshSkins() end
+                end
+            })
+            GameDeagleSection:Dropdown({
+                Name = "Deagle Skin",
+                Options = gdSkinOptions,
+                Default = Config.GameDeagleSkin,
+                Callback = function(v)
+                    local n = extractDropdownString(v)
+                    if n then
+                        Config.GameDeagleSkin = n
+                        if gkAPI and gkAPI.refreshSkins then gkAPI.refreshSkins() end
+                    end
+                end
+            })
         end
 
         local VMSection = VisualsTab:Section({ Name = "Viewmodel Offset", Icon = "wrench", Side = 1 })
@@ -9723,6 +11236,8 @@ end)
 
         MovementSection:Toggle({ Name = "Fast Strafe", Default = Config.FastStrafe, Callback = function(v) Config.FastStrafe = v end })
         MovementSection:Slider({ Name = "Strafe Speed", Min = 20, Max = 45, Default = Config.FastStrafeSpeed, Callback = function(v) Config.FastStrafeSpeed = math.min(v, 45) end })
+        MovementSection:Toggle({ Name = "Legit Strafe Assist", Default = Config.LegitStrafeAssist, Callback = function(v) Config.LegitStrafeAssist = v end })
+        MovementSection:Slider({ Name = "Strafe Assist Strength", Min = 10, Max = 100, Default = Config.LegitStrafeStrength, Callback = function(v) Config.LegitStrafeStrength = v end })
         MovementSection:Toggle({
             Name = "No Shift Slowdown",
             Default = Config.NoShiftSlowdown,
@@ -9854,7 +11369,7 @@ end)
 
         local HitsKillsSection = MiscTab:Section({ Name = "Hits / Kills", Icon = "bomb", Side = 2 })
         HitsKillsSection:Dropdown({ Name = "Hit Sound", Options = SoundList, Default = Config.HitSound, Callback = function(v) local s = extractDropdownString(v); if s then Config.HitSound = s end end })
-        HitsKillsSection:Slider({ Name = "Hit Sound Volume", Min = 1, Max = 100, Default = math.round(Config.HitSoundVolume * 100), Suffix = "%", Callback = function(v) Config.HitSoundVolume = v / 100 end })
+        HitsKillsSection:Slider({ Name = "Hit Sound Volume", Min = 1, Max = 500, Default = math.round(Config.HitSoundVolume * 100), Suffix = "%", Callback = function(v) Config.HitSoundVolume = v / 100 end })
         HitsKillsSection:Divider()
         createColorToggle(HitsKillsSection, { Name = "Hit Overlay" }, "HitOverlayEnabled", "HitOverlayColor")
         HitsKillsSection:Slider({ Name = "Overlay Lifetime", Min = 3, Max = 30, Default = math.round(Config.HitOverlayDuration * 10), Callback = function(v) Config.HitOverlayDuration = v / 10 end })
@@ -9871,6 +11386,22 @@ end)
                 if Config.EmoteGriddy ~= v and GriddyEmote.SetPlaying then
                     GriddyEmote.SetPlaying(v)
                 end
+            end
+        })
+
+        local EffectsSection = MiscTab:Section({ Name = "Game Effects", Icon = "globe", Side = 2 })
+        EffectsSection:Toggle({
+            Name = "No Death & Speed Effects",
+            Default = Config.RemoveScreenEffects,
+            Callback = function(v)
+                Config.RemoveScreenEffects = v
+            end
+        })
+        EffectsSection:Toggle({
+            Name = "No Hit & Kill Sounds",
+            Default = Config.RemoveKillSounds,
+            Callback = function(v)
+                Config.RemoveKillSounds = v
             end
         })
     end)()
@@ -10907,7 +12438,9 @@ end)()
         rowLayout.Padding = UDim.new(0, 3)
         rowLayout.Parent = row
 
-        local kindColor = COLOR_BASE_ACCENT
+        local baseAccent = Config.WidgetAccentColor or COLOR_BASE_ACCENT
+        local kindColor = baseAccent
+        local isAccent = (kind ~= "harm" and kind ~= "miss")
         if kind == "harm" then
             kindColor = Color3.fromRGB(211, 80, 80)
         elseif kind == "miss" then
@@ -10989,6 +12522,8 @@ end)()
             born = os.clock(),
             progress = { 0 },
             forceExpire = false,
+            dead = false,
+            isAccent = isAccent,
         }
         table.insert(activeLogRows, entry)
 
@@ -11004,7 +12539,6 @@ end)()
         end
     end
 
-    local base_r, base_g, base_b = 0.64, 0.45, 1.0
     local frameCount = 0
     local lastFpsUpdate = os.clock()
     local lastTimeStr = ""
@@ -11014,10 +12548,11 @@ end)()
         local now = os.clock()
         local pulse = math.sin(now * 2.4) * 0.5 + 0.5
         local boost = 0.10 * pulse
+        local baseCol = Config.WidgetAccentColor or COLOR_BASE_ACCENT
         local accentColor = Color3.new(
-            math.clamp(base_r + boost, 0, 1),
-            math.clamp(base_g + boost, 0, 1),
-            math.clamp(base_b + boost, 0, 1)
+            math.clamp(baseCol.R + boost, 0, 1),
+            math.clamp(baseCol.G + boost, 0, 1),
+            math.clamp(baseCol.B + boost, 0, 1)
         )
 
         for _, item in ipairs(accentTargets) do
@@ -11094,6 +12629,10 @@ end)()
                     item.iconBox.BackgroundTransparency = 1 - (140 / 255) * totalAlpha
                     item.edge.BackgroundTransparency = 1 - totalAlpha
                     item.miniBfly.ImageTransparency = 1 - totalAlpha
+                    if item.isAccent then
+                        item.edge.BackgroundColor3 = accentColor
+                        item.miniBfly.ImageColor3 = accentColor
+                    end
                     item.textBox.BackgroundTransparency = 1 - (96 / 255) * totalAlpha
                     item.lbl.TextTransparency = 1 - totalAlpha
                 end
